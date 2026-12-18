@@ -11,7 +11,15 @@ class Denied(ImportProblem):
 
 
 async def authorized(
-    ds, actor, database, table, *, create_name=None, upsert=False, use=True
+    ds,
+    actor,
+    database,
+    table,
+    *,
+    create_name=None,
+    upsert=False,
+    edit_metadata=False,
+    use=True,
 ):
     db = ds.databases.get(database)
     if not db or not db.is_mutable:
@@ -29,6 +37,8 @@ async def authorized(
     required = ["insert-row"]
     if table is not None:
         required.append("view-table")
+        if edit_metadata:
+            required.append("alter-table")
     if upsert:
         required.append("update-row")
     decisions.update(

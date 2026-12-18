@@ -645,3 +645,109 @@ async def test_incomplete_and_wrong_method(ds, download):
         await ds.client.post(BASE + "/start", actor=ROOT, json=REQUEST)
     ).status_code == 400
     assert not download["requests"]
+
+
+@pytest.mark.parametrize(
+    "suffix,headers,changes,auto",
+    [
+        ("", {}, {}, True),
+        ("?signature=private", {}, {}, False),
+        ("#private", {}, {}, False),
+        ("", REQUEST["headers"], {}, False),
+        ("", {}, {"metadata": {"source_url": ""}}, False),
+    ],
+)
+async def test_default_source_url(ds, download, suffix, headers, changes, auto):
+    body = dict(REQUEST, url="https://example.org/plain.csv" + suffix, headers=headers)
+    data = confirmation(await preview(ds, body, EDITOR), body)
+    data.update(table_name="renamed", **changes)
+    status = await finish(ds, await start(ds, data, EDITOR), EDITOR)
+    assert status["status"] == "completed"
+    assert await ds.get_resource_metadata("data", "renamed") == (
+        {"source_url": body["url"]} if auto else {}
+    )
+    assert not await ds.get_resource_metadata("data", "plain")
+
+
+async def test_import_table_metadata(ds, download):
+    data = confirmation(await preview(ds))
+    metadata = {
+        "title": "World cities",
+        "description": "Cities <b>worldwide</b>",
+        "source": "City catalog",
+        "source_url": "https://example.org/catalog",
+        "license": "CC0",
+        "license_url": "https://example.org/license",
+        "about": "About this dataset",
+        "about_url": "https://example.org/about",
+    }
+    status = await finish(ds, await start(ds, dict(data, metadata=metadata)))
+    assert status["status"] == "completed"
+    assert await ds.get_resource_metadata("data", data["table_name"]) == metadata
+    page = await ds.client.get(status["table_url"], actor=ROOT)
+    assert 'href="https://example.org/catalog"' in page.text
+    assert "Cities &lt;b&gt;worldwide&lt;/b&gt;" in page.text
+
+
+async def test_invalid_table_metadata(ds, download):
+    data = confirmation(await preview(ds))
+    for metadata in (
+        {"source_url": "javascript:alert(1)"},
+        {"license_url": "data:text/html,hello"},
+        {"about_url": "https://user:private@example.org/"},
+        {"description_html": "<b>raw HTML</b>"},
+    ):
+        response = await ds.client.post(
+            BASE + "/start", actor=ROOT, json=dict(data, metadata=metadata)
+        )
+        assert response.status_code == 400
+    assert len(download["requests"]) == 1
+
+
+async def test_append_preserves_attribution_and_checks_permission(ds, download):
+    download["data"] = b"id,name\n2,Paris\n"
+    body = {"database": "data", "table": "cities", "url": "https://example.org/new.csv"}
+    original = "https://example.org/original"
+    await ds.set_resource_metadata("data", "cities", "source_url", original)
+    data = confirmation(await preview(ds, body, APPENDER), body)
+    response = await ds.client.post(
+        BASE + "/start", actor=APPENDER, json=dict(data, metadata={"source_url": ""})
+    )
+    assert response.status_code == 403
+    status = await finish(ds, await start(ds, data, APPENDER), APPENDER)
+    assert status["status"] == "completed"
+    assert await ds.get_resource_metadata("data", "cities") == {"source_url": original}
+
+
+async def test_existing_metadata_changes_only_after_success(ds, download):
+    body = dict(REQUEST, table="cities")
+    original = {"source_url": "https://example.org/old", "license": "CC0"}
+    for key, value in original.items():
+        await ds.set_resource_metadata("data", "cities", key, value)
+    data = confirmation(await preview(ds, body), body)
+    data["metadata"] = {"source_url": "", "title": "Locations"}
+    # The first row conflicts with an existing key, so the append fails.
+    assert (await finish(ds, await start(ds, data)))["status"] == "failed"
+    assert await ds.get_resource_metadata("data", "cities") == original
+    status = await finish(ds, await start(ds, dict(data, upsert=True)))
+    assert status["status"] == "completed"
+    assert await ds.get_resource_metadata("data", "cities") == {
+        "license": "CC0",
+        "title": "Locations",
+    }
+
+
+async def test_metadata_write_failure_preserves_completed_import(
+    ds, download, monkeypatch
+):
+    async def failure(*args):
+        raise RuntimeError("private storage error")
+
+    monkeypatch.setattr(ds, "set_resource_metadata", failure)
+    data = confirmation(await preview(ds))
+    data["metadata"] = {"source": "City records"}
+    result = await finish(ds, await start(ds, data))
+    assert result["status"] == "completed"
+    assert result["row_count"] == 2
+    assert result["table_url"] == "/data/cities_1"
+    assert "metadata" in result["error"] and "private" not in result["error"]

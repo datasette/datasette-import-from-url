@@ -26,11 +26,12 @@ datasette serve --create data.db --internal internal.db --root
 1. Open a database page to create a table or a table page to add rows. Choose **Import from URL** from the actions menu.
 2. Paste a URL and click **Preview rows**. The preview stops after 20 rows or 1 MiB, whichever comes first. It shows the full file size when the server reports it. For authenticated HTTPS requests, expand **Custom HTTP headers** and enter one header per line.
 3. For a new table, rename or skip columns, check their types and choose a primary key or let the plugin add an integer ID. For an existing table, map the columns and optionally enable **upsert** to update rows with matching primary keys.
-4. Click **Start import**. You can **View rows so far** in a new tab, **Cancel import** during the download, or close the dialog and let the import continue in the background.
+4. Expand **Table metadata** to edit or clear the public source URL and add a title, description, source name, license or about link. The URL defaults to the original download link unless it contains a query string or fragment or you supplied custom headers.
+5. Click **Start import**. You can **View rows so far** in a new tab, **Cancel import** during the download, or close the dialog and let the import continue in the background.
 
 Datasette streams rows into a hidden staging table in the same database, committing every 1,000 rows or about 1 MiB. When the download finishes, it renames the table or merges the rows into an existing table in one transaction. Cancellation or failure drops the staging table and leaves the destination unchanged.
 
-The plugin records imports in the `import_from_url_history` table in Datasette's internal database. Use `--internal internal.db` to keep that history across restarts.
+The plugin records imports in the `import_from_url_history` table in Datasette's internal database. Use `--internal internal.db` to keep the history and table metadata across restarts.
 
 ## Supported formats
 
@@ -61,11 +62,13 @@ Use the original source column names for `pk`, `name.COLUMN`, `type.COLUMN` (`te
 
 Use `unpack=customer&pk=customer.id&name.customer.id=customer_id` to extract the keys of `customer` and use its `id` as the primary key named `customer_id`. Repeat `unpack` for multiple objects. To also keep the original, add `type.customer=text` for a new table or `name.customer=customer` for an existing one.
 
+Use `metadata.source_url=https://example.org/datasets/trees&metadata.source=City+Trees` to link to a dataset page. You can also prefill `metadata.title`, `metadata.description`, `metadata.license`, `metadata.license_url`, `metadata.about` and `metadata.about_url`. Existing table metadata takes priority over link suggestions.
+
 Prefilled links keep the supplied download URL until you change it. The dialog keeps pasted URLs and custom headers out of the address bar. Avoid sharing signed URLs. If you generate links in code, use `URLSearchParams` to encode the values.
 
 ## Permissions and security
 
-Only grant `import-from-url` to trusted users. Even a preview makes a request from your server. The root user has access by default. Imports require `insert-row`, plus `create-table` for new tables or `view-table` for existing ones. Upserts also require `update-row`.
+Only grant `import-from-url` to trusted users. Even a preview makes a request from your server. The root user has access by default. Imports require `insert-row`, plus `create-table` for new tables or `view-table` for existing ones. Upserts also require `update-row`. Editing metadata on an existing table requires `alter-table`.
 
 The plugin manages staging tables without requiring `create-table`. Only the importing actor can browse their staging table through Datasette's table pages and API. Anyone with `execute-sql` can query the whole database, including staging tables.
 

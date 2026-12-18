@@ -1,5 +1,6 @@
 (() => {
   const route = /^#import-from-url(?:\?(.*))?$/;
+  const metadataKeys = ["source", "source_url", "title", "description", "license", "license_url", "about", "about_url"];
   let activeModal;
 
   // The page and its permission-checked action determine the destination.
@@ -7,7 +8,7 @@
   function linkOptions(query, existing) {
     const options = new URLSearchParams(query);
     const fields = existing ? ["upsert"] : ["table_name", "pk"];
-    fields.push("url", "format", "json_key", "skip", "unpack");
+    fields.push("url", "format", "json_key", "skip", "unpack", ...metadataKeys.map((key) => "metadata." + key));
     for (const key of new Set(options.keys())) {
       if (fields.includes(key) || key.startsWith("name.") || (!existing && key.startsWith("type.")))
         continue;
@@ -361,6 +362,24 @@
               <label>Primary key<select class="ifu-pk"></select></label>
             </div>
             <label hidden><input type="checkbox" class="ifu-upsert"> Update rows with matching primary keys (upsert)</label>
+            <details class="ifu-metadata">
+              <summary>Table metadata <span></span></summary>
+              <p>Anyone who can read this table can see these details. Clear the source URL to omit the link.</p>
+              <div class="ifu-metadata-fields">
+                <div class="ifu-pair">
+                  <label>Source<input name="source" maxlength="16384" placeholder="Source name"></label>
+                  <label>Source URL<input name="source_url" inputmode="url" spellcheck="false" autocapitalize="none" maxlength="16384" placeholder="https://…"></label>
+                </div>
+                <label>Title<input name="title" maxlength="16384" placeholder="Display name for the table"></label>
+                <label>Description<textarea name="description" rows="3" maxlength="16384"></textarea></label>
+                <div class="ifu-pair">
+                  <label>License<input name="license" maxlength="16384"></label>
+                  <label>License URL<input name="license_url" inputmode="url" spellcheck="false" autocapitalize="none" maxlength="16384" placeholder="https://…"></label>
+                  <label>About<input name="about" maxlength="16384"></label>
+                  <label>About URL<input name="about_url" inputmode="url" spellcheck="false" autocapitalize="none" maxlength="16384" placeholder="https://…"></label>
+                </div>
+              </div>
+            </details>
             <div class="ifu-unpack" hidden>
               <div role="group" aria-label="Unpack JSON"></div>
               <p hidden>Unpacking skips the original column by default. Keep it to preserve keys that appear after the preview.</p>
@@ -391,6 +410,9 @@
     const source = find(".ifu-source");
     const preview = find(".ifu-preview");
     const url = find(".ifu-source input[type=url]");
+    const metadata = find(".ifu-metadata");
+    const metadataInputs = [...metadata.querySelectorAll("[name]")];
+    const edits = new Map();
     const format = find(".ifu-format");
     const key = find(".ifu-key");
     const name = find(".ifu-name");
@@ -403,7 +425,7 @@
     const error = find(".ifu-error");
     const job = find(".ifu-job");
     const controller = new AbortController();
-    let timer, original, token, readColumns;
+    let timer, original, token, readColumns, readMetadata;
     find(".modal-meta").textContent = table === null ? database : `${database}.${table}`;
     url.value = options.get("url") || "";
     // Keep URLs supplied by prefilled links. Never put a pasted URL in history.
@@ -411,6 +433,9 @@
       const previous = options.get("url") || original?.url;
       if (!previous || url.value === previous) return;
       options.delete("url");
+      // A different download shouldn't inherit the old dataset's attribution.
+      for (const key of metadataKeys) options.delete("metadata." + key);
+      edits.clear();
     };
     format.value = options.get("format") || "auto";
     if (!format.value) format.value = "auto";
@@ -442,8 +467,48 @@
       (show ? (table === null ? name : find(".ifu-summary")) : url).focus();
     }
 
+    function displayMetadata(data) {
+      const current = data.metadata;
+      metadata.hidden = current === null;
+      if (metadata.hidden) return () => ({});
+      const sourceField = find('[name="source_url"]');
+      const summary = metadata.querySelector("summary span");
+      function updateSummary() {
+        summary.textContent = sourceField.value.trim() || "No source link";
+      }
+      for (const input of metadataInputs) {
+        const key = input.name;
+        // A link can suggest missing fields, never replace an existing
+        // attribution. Keep the prior source label and URL together.
+        const hasValue = key === "source" || key === "source_url"
+          ? current.source || current.source_url : current[key];
+        const fallback = key === "source_url" ? data.default_source_url : "";
+        const initial = hasValue ? current[key] || "" : options.get("metadata." + key) ?? fallback;
+        input.value = edits.get(key) ?? initial;
+        input.oninput = () => {
+          edits.set(key, input.value);
+          // Never copy implicit defaults or existing metadata into history.
+          if (table === null && options.has("url")) options.set("metadata." + key, input.value);
+          else options.delete("metadata." + key);
+          updateSummary();
+        };
+      }
+      updateSummary();
+      return () => {
+        const changes = {};
+        for (const input of metadataInputs) {
+          const key = input.name;
+          if (current[key] && !edits.has(key)) continue;
+          const original = table === null && key === "source_url" ? data.default_source_url : current[key] || "";
+          if (input.value.trim() !== original) changes[key] = input.value.trim();
+        }
+        return changes;
+      };
+    }
+
     function display(data) {
       token = data.token;
+      readMetadata = displayMetadata(data);
       const warnings = new Set();
       name.value = options.get("table_name") ?? data.table_name;
       find(".ifu-preview .ifu-pair").hidden = name.disabled = table !== null;
@@ -606,7 +671,7 @@
             database,
             table,
             url: url.value,
-            headers: readHeaders(find("textarea").value, url.value),
+            headers: readHeaders(find(".ifu-source textarea").value, url.value),
             format: format.value,
             json_key: key.parentElement.hidden ? null : key.value || null,
           };
@@ -616,9 +681,10 @@
             ...original,
             token,
             table_name: table ?? name.value.trim(),
+            metadata: readMetadata(),
             ...readColumns(upsert.checked),
           });
-          original = readColumns = token = null;
+          original = readMetadata = readColumns = token = null;
           find("form").reset();
           find("form").remove();
           dialog.classList.remove("ifu-wide");
@@ -640,6 +706,7 @@
         }
       } catch (e) {
         active.disabled = false;
+        if (starting && e.message.includes("metadata")) metadata.open = true;
         submit.textContent = label;
         showError(e.message);
       } finally {

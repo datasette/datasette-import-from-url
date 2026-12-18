@@ -102,7 +102,7 @@ async def test_create_then_upsert(browser_app):
         await page.locator(".page-action-menu summary").click()
         await page.get_by_role("menuitem", name="Import from URL").click()
         await dialog.get_by_label("URL", exact=True).fill(url)
-        await dialog.locator("summary").click()
+        await dialog.locator(".ifu-source summary").click()
         await dialog.get_by_label("Custom HTTP headers").fill(
             "Authorization: Bearer sample"
         )
@@ -429,7 +429,7 @@ async def test_share_column_settings_without_pasted_url(browser_app):
     await expect(page).to_have_url(base + "#import-from-url")
     source = "https://example.org/initial.csv?x=one&y=two+three"
     await dialog.get_by_label("URL", exact=True).fill(source)
-    await dialog.locator("summary").click()
+    await dialog.locator(".ifu-source summary").click()
     await dialog.get_by_label("Custom HTTP headers").fill(
         "Authorization: Bearer private"
     )
@@ -508,3 +508,100 @@ async def test_link_override_suggested_key_and_handle_missing_columns(browser_ap
     await page.goto(DATABASE + "#other")
     await expect(dialog).not_to_be_visible()
     await expect(page).to_have_url(DATABASE + "#other")
+
+
+async def test_public_metadata_and_back(browser_app):
+    page, dialog, db, _ = browser_app
+    public = "https://example.org/catalog/places"
+    params = {
+        "url": "https://example.org/places.csv",
+        "metadata.source_url": public,
+        "metadata.source": "City & County",
+    }
+    await page.goto(DATABASE + "#import-from-url?" + urlencode(params))
+    preview = dialog.get_by_role("button", name="Preview rows")
+    await preview.click()
+    summary = dialog.locator(".ifu-metadata summary")
+    await expect(summary).to_contain_text(public)
+    await summary.click()
+    await expect(dialog.get_by_label("Source", exact=True)).to_have_value(
+        "City & County"
+    )
+    await dialog.get_by_label("Title", exact=True).fill("Places")
+    await dialog.get_by_label("Description").fill("City locations")
+    await dialog.get_by_role("button", name="Back").click()
+    assert "metadata.title=Places" in page.url
+    assert parse_qs(urlsplit(page.url).fragment.split("?", 1)[1])["url"] == [
+        params["url"]
+    ]
+    await preview.click()
+    await expect(dialog.get_by_label("Source URL", exact=True)).to_have_value(public)
+    await expect(dialog.get_by_label("Title", exact=True)).to_have_value("Places")
+    await dialog.get_by_role("button", name="Start import").click()
+    await dialog.get_by_role("link", name="View table").wait_for()
+    assert await db.ds.get_resource_metadata("data", "places") == {
+        "title": "Places",
+        "description": "City locations",
+        "source_url": public,
+        "source": "City & County",
+    }
+
+
+async def test_replacing_linked_url_removes_previous_attribution(browser_app):
+    page, dialog, _, _ = browser_app
+    await page.goto(
+        DATABASE + "#import-from-url?url=https://example.org/places.csv"
+        "&metadata.source=Places&metadata.source_url=https://example.org/catalog"
+    )
+    await expect(dialog.locator(".ifu-source input[type=checkbox]")).to_have_count(0)
+    await dialog.get_by_label("URL", exact=True).fill(
+        "https://example.org/initial.csv?signature=private"
+    )
+    await dialog.get_by_role("button", name="Preview rows").click()
+    await expect(page).to_have_url(DATABASE + "#import-from-url")
+    await dialog.locator(".ifu-metadata summary").click()
+    await expect(dialog.get_by_label("Source", exact=True)).to_have_value("")
+    await expect(dialog.get_by_label("Source URL", exact=True)).to_have_value("")
+
+
+async def test_clear_automatic_source_link(browser_app):
+    page, dialog, db, _ = browser_app
+    await page.goto(DATABASE + "#import-from-url")
+    source = "https://example.org/places.csv"
+    await dialog.get_by_label("URL", exact=True).fill(source)
+    await dialog.get_by_role("button", name="Preview rows").click()
+    await dialog.locator(".ifu-metadata summary").click()
+    link = dialog.get_by_label("Source URL", exact=True)
+    await expect(link).to_have_value(source)
+    assert "example.org" not in page.url
+    await link.fill("")
+    await dialog.get_by_label("License", exact=True).fill("CC0")
+    await dialog.get_by_role("button", name="Start import").click()
+    await dialog.get_by_role("link", name="View table").wait_for()
+    assert await db.ds.get_resource_metadata("data", "places") == {"license": "CC0"}
+
+
+async def test_existing_metadata_precedes_link_suggestions(browser_app):
+    page, dialog, db, _ = browser_app
+    await db.execute_write("create table places(label text)")
+    await db.ds.set_resource_metadata(
+        "data", "places", "source_url", "https://example.org/existing"
+    )
+    await page.goto(
+        DATABASE
+        + "/places#import-from-url?url=https://example.org/places.csv&metadata.source_url=https://example.org/other&metadata.source=Other"
+    )
+    await dialog.get_by_role("button", name="Preview rows").click()
+    await dialog.locator(".ifu-metadata summary").click()
+    await expect(dialog.get_by_label("Source URL", exact=True)).to_have_value(
+        "https://example.org/existing"
+    )
+    await expect(dialog.get_by_label("Source", exact=True)).to_have_value("")
+    await dialog.get_by_label("Source URL", exact=True).fill(
+        "https://example.org/corrected"
+    )
+    await dialog.get_by_role("button", name="Start import").click()
+    await dialog.get_by_role("link", name="View table").wait_for()
+    assert await db.ds.get_resource_metadata("data", "places") == {
+        "source_url": "https://example.org/corrected"
+    }

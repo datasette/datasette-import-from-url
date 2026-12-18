@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlite_utils.utils import TypeTracker
 
 from .errors import ImportProblem
+from .metadata import TableMetadata
 from .network import open_source, source_url
 from .parsing import read_rows
 
@@ -40,6 +41,7 @@ class Column(BaseModel):
 
 
 class Confirmation(Source):
+    metadata: TableMetadata = Field(default_factory=TableMetadata)
     token: str
     table_name: str = Field(min_length=1, max_length=1024)
     columns: list[Column] = Field(min_length=1, max_length=2000)

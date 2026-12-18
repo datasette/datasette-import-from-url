@@ -5,6 +5,7 @@ from pydantic import ValidationError
 
 from .errors import ImportProblem
 from .jobs import actor_id, cancel_job, enqueue, setup_history
+from .metadata import TableMetadata, default_source_url
 from .network import source_url
 from .permissions import Denied, authorized, make_plan, target_columns
 from .source import Confirmation, Source, sample, verify
@@ -132,7 +133,14 @@ def post(model):
                 return await view(datasette, request.actor, data)
             except PayloadTooLarge:
                 return respond({"error": "Request too large."}, 413)
-            except ValidationError:
+            except ValidationError as ex:
+                if any(error["loc"][:1] == ("metadata",) for error in ex.errors()):
+                    return respond(
+                        {
+                            "error": "Check the table metadata. Links must use HTTP or HTTPS without credentials."
+                        },
+                        400,
+                    )
                 return respond(
                     {"error": "Invalid request. Check the URL and column settings."},
                     400,
@@ -161,6 +169,20 @@ async def suggest_table(db, url):
 @post(Source)
 async def preview_view(ds, actor, source):
     data = await preview_data(ds, actor, source)
+    # Keep existing table metadata out of the separate Agent preview.
+    data["metadata"] = None
+    if source.table is None:
+        data["metadata"] = {}
+    elif await ds.allowed(
+        action="alter-table",
+        actor=actor,
+        resource=TableResource(source.database, source.table),
+    ):
+        current = await ds.get_resource_metadata(source.database, source.table)
+        data["metadata"] = {
+            k: v for k, v in current.items() if k in TableMetadata.model_fields and v
+        }
+    data["default_source_url"] = default_source_url(source)
     return respond(data)
 
 
@@ -193,6 +215,7 @@ async def start_view(ds, actor, source):
         source.table,
         create_name=source.table_name,
         upsert=source.upsert,
+        edit_metadata=bool(source.metadata.model_fields_set),
     )
     preview = verify(ds, source, actor)
     plan = await make_plan(db, source, preview)

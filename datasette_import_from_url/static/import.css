@@ -94,6 +94,35 @@ dialog.import-from-url [hidden] {
   resize: vertical;
 }
 
+.import-from-url .ifu-metadata summary span {
+  display: inline-block;
+  max-width: min(55vw, 38rem);
+  margin-left: .45rem;
+  vertical-align: bottom;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: .83rem;
+  font-weight: 400;
+}
+
+.import-from-url .ifu-metadata p {
+  color: var(--muted);
+  font-size: .83rem;
+}
+
+.import-from-url .ifu-metadata-fields {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.import-from-url .ifu-metadata textarea {
+  font: inherit;
+  font-weight: 400;
+}
+
 .import-from-url .ifu-unpack [role=group] {
   display: flex;
   align-items: center;

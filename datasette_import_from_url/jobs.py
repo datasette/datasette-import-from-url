@@ -8,6 +8,7 @@ import uuid
 from contextlib import aclosing
 
 from .errors import ImportProblem
+from .metadata import save_metadata
 from .network import source_url
 from .permissions import authorized
 from .source import confirmed_rows
@@ -150,6 +151,7 @@ async def run_job(ds, job_id, staging_table, actor, source, preview, plan):
             source.table,
             create_name=source.table_name,
             upsert=source.upsert,
+            edit_metadata=bool(source.metadata.model_fields_set),
         )
 
     async def before_write(n):
@@ -186,4 +188,14 @@ async def run_job(ds, job_id, staging_table, actor, source, preview, plan):
         )
         await status("failed", "Unable to complete this import.")
     else:
-        await status("completed")
+        # Metadata lives in internal.db. Once the destination commits, a
+        # metadata failure must not invite a retry that would duplicate rows.
+        try:
+            await save_metadata(ds, source)
+        except Exception:  # noqa: BLE001 - the table has already committed
+            await status(
+                "completed",
+                "Rows imported, but some table metadata could not be saved.",
+            )
+        else:
+            await status("completed")
