@@ -29,7 +29,7 @@ def _cell(value):
 async def _load_batches(datasette, plan, rows, stage, validators, progress):
     sources = [(c["source"], c.get("key")) for c in plan["columns"]]
     unpack = {source for source, key in sources if key is not None}
-    types = {c["name"]: c["type"] for c in plan["columns"]}
+    types = stage.types
     numeric = [
         i
         for i, declared in enumerate(types.values())
@@ -56,7 +56,7 @@ async def _load_batches(datasette, plan, rows, stage, validators, progress):
             )
         previewed.update(extra)
         extra.clear()
-        await stage.append(batch, types)
+        await stage.append(batch)
         batch.clear()
         await progress(count)
 
@@ -108,7 +108,6 @@ async def _load_batches(datasette, plan, rows, stage, validators, progress):
         raise ImportProblem("There were no rows to import.")
     if batch:
         await flush()
-    return count, types
 
 
 def _upsert_clause(types, pks):
@@ -194,6 +193,8 @@ class _Stage:
         self.quoted = escape_sqlite(name)
         self.plan = plan
         self.identity = None
+        self.types = {c["name"]: c["type"] for c in plan["columns"]}
+        self.count = 0
         self.width = 0
         self.auto_key = None
 
@@ -234,7 +235,8 @@ class _Stage:
             for definition in definitions:
                 conn.execute(f"ALTER TABLE main.{self.quoted} ADD COLUMN {definition}")
 
-    async def append(self, batch, types):
+    async def append(self, batch):
+        types = self.types
         auto_key = None
         if self.plan["table"] is None and self.plan["pk"] is None:
             auto_key = _automatic_key(types)
@@ -259,16 +261,20 @@ class _Stage:
 
         # A cancelled await cannot remove a job from Datasette's writer queue.
         # Settle the transaction before deciding which table belongs to us.
-        write = asyncio.create_task(self.db.execute_write_fn(insert))
-        try:
-            self.identity = await asyncio.shield(write)
-        except asyncio.CancelledError:
-            self.identity = await write
-            raise
-        self.width = len(types)
-        self.auto_key = auto_key
+        async def commit():
+            self.identity = await self.db.execute_write_fn(insert)
+            self.count += len(batch)
+            self.width = len(types)
+            self.auto_key = auto_key
 
-    def publish(self, conn, types, count):
+        write = asyncio.create_task(commit())
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            await write
+            raise
+
+    def publish(self, conn):
         with _write_errors():
             self._check(conn)
             if self.plan["table"] is None:
@@ -280,7 +286,7 @@ class _Stage:
                     "SELECT sql FROM main.sqlite_master WHERE type='table' AND name=?",
                     [name],
                 ).fetchone()[0]
-            _merge(conn, self.quoted, self.plan, types, count)
+            _merge(conn, self.quoted, self.plan, self.types, self.count)
             conn.execute(f"DROP TABLE main.{self.quoted}")
 
     def discard(self, conn):
@@ -289,8 +295,9 @@ class _Stage:
             conn.execute(f"DROP TABLE main.{self.quoted}")
 
 
-async def _publish(datasette, db, actor, plan, stage, count, types):
-    schema = await db.execute_write_fn(lambda conn: stage.publish(conn, types, count))
+async def _publish(datasette, db, actor, plan, stage):
+    count = stage.count
+    schema = await db.execute_write_fn(stage.publish)
     stage.identity = None
     table = plan["table_name"]
     try:
@@ -312,7 +319,16 @@ async def _publish(datasette, db, actor, plan, stage, count, types):
 
 
 async def write_rows(
-    datasette, db, actor, plan, rows, progress, before_write, *, staging_table=None
+    datasette,
+    db,
+    actor,
+    plan,
+    rows,
+    progress,
+    before_write,
+    *,
+    staging_table=None,
+    keep_on_cancel=None,
 ):
     validators = {}
     if plan["table"] is not None:
@@ -321,14 +337,17 @@ async def write_rows(
         raise ImportProblem("Upserting requires an existing table.")
     stage = _Stage(db, staging_table or "_import_" + uuid.uuid4().hex, plan)
     try:
-        count, types = await _load_batches(
-            datasette, plan, rows, stage, validators, progress
-        )
-        await before_write(count)
+        try:
+            await _load_batches(datasette, plan, rows, stage, validators, progress)
+            await before_write(stage.count)
+        except asyncio.CancelledError:
+            if not stage.count or not keep_on_cancel or not await keep_on_cancel():
+                raise
+            # Discard any buffered rows. Recheck permissions even if the
+            # interruption raced the original transition to publication.
+            await before_write(stage.count)
         # Once publication starts, report the real outcome even on shutdown.
-        write = asyncio.create_task(
-            _publish(datasette, db, actor, plan, stage, count, types)
-        )
+        write = asyncio.create_task(_publish(datasette, db, actor, plan, stage))
         try:
             return await asyncio.shield(write)
         except asyncio.CancelledError:

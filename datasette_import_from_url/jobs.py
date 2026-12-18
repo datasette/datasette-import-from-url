@@ -105,13 +105,14 @@ async def enqueue(ds, actor, source, preview, plan):
     return job_id
 
 
-async def cancel_job(ds, job_id):
-    # Compete with the transition to 'writing' in one SQLite update. Once
-    # publication starts, we cannot safely promise to undo the transaction.
+async def request_stop(ds, job_id, *, keep):
+    # The first choice wins, including races with normal publication. Only
+    # allow keeping rows once a batch has committed to the working table.
     result = await ds.get_internal_database().execute_write(
-        """update import_from_url_history set status='cancelling'
-           where id=? and status in ('pending', 'running')""",
-        [job_id],
+        """update import_from_url_history set status=?
+           where id=? and status in ('pending', 'running')
+             and (not ? or (status='running' and row_count > 0))""",
+        ["stopping" if keep else "cancelling", job_id, keep],
     )
     if not result.rowcount:
         return False
@@ -128,6 +129,7 @@ async def run_job(ds, job_id, staging_table, actor, source, preview, plan):
     info = preview["info"]
     last_update = 0
     count = 0
+    stopped = False
 
     async def status(state, error=None):
         values = [state, count, info.get("bytes_read", 0), info.get("content_length")]
@@ -172,12 +174,29 @@ async def run_job(ds, job_id, staging_table, actor, source, preview, plan):
             edit_metadata=bool(source.metadata.model_fields_set),
         )
 
+    async def keep_on_cancel():
+        nonlocal stopped
+        # A shutdown, a discard, and an explicit stop can all interrupt the
+        # same await. Only the owner's recorded stop authorizes publication.
+        row = (
+            await internal.execute(
+                "select status from import_from_url_history where id=?", [job_id]
+            )
+        ).first()
+        if not row or row["status"] != "stopping":
+            return False
+        await rows.aclose()
+        stopped = True
+        return True
+
     async def before_write(n):
         nonlocal count
         count = n
         if await check() is not db:
             raise ImportProblem("The destination database changed. Preview again.")
-        await status("writing")
+        # A stop already claimed publication in request_stop().
+        if not stopped:
+            await status("writing")
 
     try:
         await status("running")
@@ -192,6 +211,7 @@ async def run_job(ds, job_id, staging_table, actor, source, preview, plan):
                 progress,
                 before_write,
                 staging_table=staging_table,
+                keep_on_cancel=keep_on_cancel,
             )
     except asyncio.CancelledError:
         await status("cancelled")
@@ -208,12 +228,13 @@ async def run_job(ds, job_id, staging_table, actor, source, preview, plan):
     else:
         # Metadata lives in internal.db. Once the destination commits, a
         # metadata failure must not invite a retry that would duplicate rows.
+        outcome = "stopped" if stopped else "completed"
         try:
             await save_metadata(ds, source)
         except Exception:  # noqa: BLE001 - the table has already committed
             await status(
-                "completed",
+                outcome,
                 "Rows imported, but some table metadata could not be saved.",
             )
         else:
-            await status("completed")
+            await status(outcome)
