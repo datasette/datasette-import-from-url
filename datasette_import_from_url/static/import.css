@@ -234,9 +234,50 @@ dialog.import-from-url [hidden] {
   color: var(--muted);
 }
 
-.import-from-url .ifu-back,
-.import-from-url .ifu-cancel {
+.import-from-url .modal-footer {
+  flex-wrap: wrap;
+}
+
+.import-from-url .ifu-back {
   margin-right: auto;
+}
+
+.import-from-url .ifu-cancel:not([hidden]) ~ .ifu-close {
+  margin-left: auto;
+}
+
+.import-from-url .ifu-context {
+  border-bottom: 1px solid var(--rule);
+  padding-bottom: 14px;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.import-from-url .ifu-context strong {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  margin-bottom: 5px;
+  font-size: 1rem;
+  line-height: 1.35;
+  color: var(--ink);
+}
+
+.import-from-url .ifu-context code {
+  font: 0.8rem ui-monospace, monospace;
+  color: var(--ink);
+}
+
+.import-from-url .ifu-status {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.import-from-url .ifu-percent {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .import-from-url .ifu-staging {
@@ -244,10 +285,21 @@ dialog.import-from-url [hidden] {
   font-weight: 600;
 }
 
-.import-from-url .ifu-cancel {
+.import-from-url :is(.ifu-cancel, .ifu-keep) {
   background: transparent;
-  color: #b91c1c;
   border: 1px solid currentColor;
+}
+
+.import-from-url .ifu-keep {
+  color: var(--accent);
+}
+
+.import-from-url .ifu-keep:hover {
+  background: var(--card);
+}
+
+.import-from-url .ifu-cancel {
+  color: #b91c1c;
 }
 
 .import-from-url .ifu-cancel:hover {
@@ -288,5 +340,15 @@ dialog.import-from-url [hidden] {
 
   .import-from-url :is(input, textarea, select) {
     font-size: 1rem;
+  }
+}
+
+@media (max-width: 460px) {
+  .import-from-url :is(.ifu-cancel, .ifu-keep) {
+    flex: 1 0 auto;
+  }
+
+  .import-from-url .ifu-keep:not([hidden]) + .ifu-close {
+    flex-basis: 100%;
   }
 }

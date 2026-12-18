@@ -9,6 +9,10 @@
     const options = new URLSearchParams(query);
     const fields = existing ? ["upsert"] : ["table_name", "pk"];
     fields.push("url", "format", "json_key", "skip", "unpack", ...metadataKeys.map((key) => "metadata." + key));
+    const expected = options.get("expected_rows");
+    if (/^[1-9]\d*$/.test(expected) && Number.isSafeInteger(Number(expected))) {
+      fields.push("expected_rows");
+    }
     for (const key of new Set(options.keys())) {
       if (fields.includes(key) || key.startsWith("name.") || (!existing && key.startsWith("type.")))
         continue;
@@ -388,16 +392,24 @@
           </fieldset>
         </form>
         <div class="ifu-job" hidden>
-          <strong role="status"></strong>
+          <div class="ifu-context" hidden>
+            <strong hidden></strong>
+            <span></span> <span role="img" aria-label="into table">→</span> <code></code>
+          </div>
+          <div class="ifu-status">
+            <strong role="status"></strong>
+            <span class="ifu-percent" aria-hidden="true" hidden></span>
+          </div>
           <progress aria-label="Import progress"></progress>
-          <a class="ifu-staging" hidden target="_blank" rel="noopener noreferrer">View rows so far</a>
+          <a class="ifu-staging" hidden rel="noreferrer">View rows so far</a>
           <p>You can close this dialog. The import will continue in the background.</p>
         </div>
         <p class="ifu-error" hidden role="alert" tabindex="-1"></p>
       </div>
       <div class="modal-footer">
         <button class="modal-btn modal-btn-ghost ifu-back" hidden>Back</button>
-        <button class="modal-btn modal-btn-danger ifu-cancel" hidden>Cancel import</button>
+        <button class="modal-btn modal-btn-danger ifu-cancel" hidden>Cancel and discard</button>
+        <button class="modal-btn ifu-keep" hidden>Stop and keep rows</button>
         <button class="modal-btn modal-btn-ghost ifu-close">Cancel</button>
         <button class="modal-btn modal-btn-primary" type="submit" form="ifu-form">Preview rows</button>
         <a class="modal-btn modal-btn-primary ifu-result" hidden>View table</a>
@@ -419,9 +431,13 @@
     const back = find(".ifu-back");
     const close = find(".ifu-close");
     const cancel = find(".ifu-cancel");
+    const keep = find(".ifu-keep");
     const staging = find(".ifu-staging");
     const error = find(".ifu-error");
     const job = find(".ifu-job");
+    const context = find(".ifu-context");
+    const progress = find("progress");
+    const percent = find(".ifu-percent");
     const controller = new AbortController();
     let timer, original, token, readColumns, readMetadata;
     find(".modal-meta").textContent = table === null ? database : `${database}.${table}`;
@@ -431,6 +447,7 @@
       const previous = options.get("url") || original?.url;
       if (!previous || url.value === previous) return;
       options.delete("url");
+      options.delete("expected_rows");
       // A different download shouldn't inherit the old dataset's attribution.
       for (const key of metadataKeys) options.delete("metadata." + key);
       edits.clear();
@@ -614,7 +631,7 @@
     }
 
     function finishJob(canRetry) {
-      find("progress").hidden = find(".ifu-job p").hidden = true;
+      progress.hidden = percent.hidden = find(".ifu-job p").hidden = true;
       back.hidden = !canRetry;
       if (!canRetry) {
         original = readMetadata = readColumns = token = null;
@@ -622,33 +639,69 @@
       }
     }
 
+    let pollVersion = 0;
     async function poll(statusUrl, retries = 0) {
+      const version = pollVersion;
       const status = find("[role=status]");
       try {
         const data = await request(statusUrl, controller.signal);
+        if (version !== pollVersion) return;
+        if (context.hidden) {
+          const host = new URL(data.source_origin).host;
+          context.querySelector("span").textContent = data.format.toUpperCase() + " from " + host;
+          // Let long table names wrap at underscores without changing copied text.
+          const destination = context.querySelector("code");
+          destination.replaceChildren();
+          for (const part of data.table_name.split(/(?<=_)/)) {
+            if (destination.firstChild) destination.append(document.createElement("wbr"));
+            destination.append(part);
+          }
+          context.hidden = false;
+        }
         const { row_count: count } = data;
         const rows = `${count.toLocaleString()} ${count === 1 ? "row" : "rows"}`;
-        const done = ["completed", "failed", "cancelled"].includes(data.status);
+        const published = ["completed", "stopped"].includes(data.status);
+        const done = published || ["failed", "cancelled"].includes(data.status);
+        // Prefer the full response's byte length. Neither a completed
+        // download nor an estimated row count implies the import is done.
+        const total = data.content_length || Number(options.get("expected_rows"));
+        const loaded = data.content_length ? data.bytes_read : count;
+        const measuring = total > 0 && data.status === "running";
+        percent.hidden = !measuring || loaded > total;
+        let loading = count ? `Loaded ${rows} so far…` : "Downloading…";
+        if (measuring) {
+          progress.max = total;
+          progress.value = Math.min(loaded, total);
+          percent.textContent = Math.floor(progress.value / total * 100) + "%";
+          loading = data.content_length
+            ? `Loaded ${rows} · ${data.downloaded} of ${data.size}`
+            : `Loaded ${rows} (${total.toLocaleString()} expected)…`;
+        } else {
+          progress.removeAttribute("value");
+        }
         status.textContent = {
           pending: "Waiting to start…",
-          running: count ? `Loaded ${rows} so far…` : "Downloading…",
+          running: loading,
           writing: table === null ? "Publishing table…" : `Merging ${rows}…`,
           cancelling: "Cancelling import…",
+          stopping: "Stopping import and keeping rows…",
+          stopped: `Kept ${rows}.`,
           completed: `Imported ${rows}.`,
           failed: "Import failed.",
           cancelled: "Import cancelled.",
         }[data.status];
         cancel.hidden = !["pending", "running"].includes(data.status);
+        keep.hidden = data.status !== "running" || !count;
         tableLink(staging, data.staging_url);
         if (done) {
           error.hidden = true;
           finishJob(data.status === "failed");
           if (data.error) showError(data.error);
-          if (data.status === "completed") tableLink(find(".ifu-result"), data.table_url);
+          if (published) tableLink(find(".ifu-result"), data.table_url);
           return;
         }
       } catch (e) {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || version !== pollVersion) return;
         if (retries === 3) {
           status.textContent = "Could not check progress. The import may still be running.";
           finishJob(false);
@@ -660,6 +713,51 @@
         return;
       }
       if (!controller.signal.aborted) timer = setTimeout(poll, 1000, statusUrl);
+    }
+
+    function showJob(statusUrl) {
+      // Keep the edited preview offscreen in case the job fails.
+      form.remove();
+      dialog.classList.remove("ifu-wide");
+      back.hidden = submit.hidden = true;
+      close.textContent = "Close";
+      job.hidden = progress.hidden = find(".ifu-job p").hidden = false;
+      progress.removeAttribute("value");
+      // Use labels supplied for this import, not an existing table’s attribution.
+      const label = (key) => (edits.get(key) ?? options.get("metadata." + key) ?? "").trim();
+      const title = context.querySelector("strong");
+      title.textContent = label("title") || label("source");
+      title.hidden = !title.textContent;
+      context.hidden = true;
+      find("[role=status]").textContent = "Waiting to start…";
+      // Back from the staging table should resume polling. Store only the
+      // job ID on this history entry, never the request or its headers.
+      staging.onclick = () => {
+        history.replaceState({ ...history.state, importFromUrlJob: statusUrl.split("/").pop() }, "");
+      };
+      async function stop(action) {
+        // Ignore a status response that was already in flight when we stopped.
+        clearTimeout(timer);
+        pollVersion++;
+        modal.busy = close.disabled = staging.inert = true;
+        cancel.disabled = keep.disabled = true;
+        error.hidden = true;
+        try {
+          await request(statusUrl + "/" + action, controller.signal, {});
+          cancel.hidden = keep.hidden = staging.hidden = true;
+        } catch (e) {
+          if (!controller.signal.aborted) showError(e.message);
+        } finally {
+          modal.busy = close.disabled = staging.inert = false;
+          cancel.disabled = keep.disabled = false;
+        }
+        if (controller.signal.aborted) return;
+        if (error.hidden) close.focus();
+        poll(statusUrl);
+      }
+      cancel.onclick = () => stop("cancel");
+      keep.onclick = () => stop("stop");
+      poll(statusUrl);
     }
 
     form.onsubmit = async (event) => {
@@ -691,25 +789,7 @@
             metadata: readMetadata(),
             ...readColumns(upsert.checked),
           });
-          // Keep the edited preview offscreen in case the job fails.
-          form.remove();
-          dialog.classList.remove("ifu-wide");
-          back.hidden = submit.hidden = true;
-          close.textContent = "Close";
-          job.hidden = find("progress").hidden = find(".ifu-job p").hidden = false;
-          cancel.disabled = false;
-          find("[role=status]").textContent = "Waiting to start…";
-          cancel.onclick = async () => {
-            cancel.disabled = true;
-            error.hidden = true;
-            try {
-              await request(data.status_url + "/cancel", controller.signal, {});
-            } catch (e) {
-              cancel.disabled = false;
-              if (!controller.signal.aborted && !cancel.hidden) showError(e.message);
-            }
-          };
-          poll(data.status_url);
+          showJob(data.status_url);
         }
       } catch (e) {
         active.disabled = false;
@@ -721,13 +801,21 @@
         if (!job.hidden) close.focus();
       }
     };
+    function clearJob(url) {
+      const state = history.state;
+      if (state?.importFromUrlJob) delete state.importFromUrlJob;
+      history.replaceState(state, "", url);
+    }
     back.onclick = () => {
       if (job.hidden) return showPreview(false);
+      // Do not resume a previous failure if the user retries and reloads.
+      if (history.state?.importFromUrlJob) clearJob(location.href);
       job.hidden = true;
       job.before(form);
       submit.hidden = false;
       close.textContent = "Cancel";
-      showPreview(true);
+      // A fresh page reached via browser Back has no in-memory preview.
+      showPreview(!!token);
     };
     close.onclick = () => modal.requestClose();
     document.body.append(modal);
@@ -739,10 +827,12 @@
       if (activeModal !== modal) return;
       activeModal = null;
       if (route.test(location.hash)) {
-        history.replaceState(history.state, "", location.pathname + location.search);
+        clearJob(location.pathname + location.search);
       }
     });
-    modal.show({ returnFocusTo: button, initialFocus: url });
+    const jobId = history.state?.importFromUrlJob;
+    if (/^[0-9a-f]{32}$/.test(jobId)) showJob(base + "/jobs/" + jobId);
+    modal.show({ returnFocusTo: button, initialFocus: job.hidden ? url : close });
     // Show the source host even if the URL is wider than the field.
     if (url.value) url.setSelectionRange(0, 0);
     return modal;

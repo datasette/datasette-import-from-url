@@ -29,9 +29,9 @@ In [Datasette Lite](https://lite.datasette.io/), use `?root=1&install=datasette/
 2. Paste a URL and click **Preview rows**. The preview stops after 20 rows or 1 MiB, whichever comes first. It shows the full file size when the server reports it. To send custom headers, expand **Custom HTTP headers** and enter one header per line.
 3. For a new table, rename or skip columns, check their types and choose a primary key or let the plugin add an integer ID. For an existing table, map the columns and optionally enable **upsert** to update rows with matching primary keys.
 4. Expand **Table metadata** to edit or clear the public source URL and add a title, description, source name, license or about link. The URL defaults to the original download link unless it contains a query string or fragment or you supplied custom headers.
-5. Click **Start import**. You can **View rows so far** in a new tab, **Cancel import** during the download, or close the dialog and let the import continue in the background.
+5. Click **Start import**. Choose **View rows so far** to inspect the data, then use your browser’s Back button to return to the progress dialog. **Close** lets the import continue in the background.
 
-Datasette streams rows into a hidden staging table in the same database, committing every 1,000 rows or about 1 MiB. When the download finishes, it renames the table or merges the rows into an existing table in one transaction. Cancellation or failure drops the staging table and leaves the destination unchanged.
+Datasette stages rows in batches of 1,000 rows or about 1 MiB. Once the first batch is saved, **Stop and keep rows** ends the download and publishes the saved batches under your chosen table name. For an existing table, it appends or upserts those rows in one transaction, just as it would after a full download. **Cancel and discard** drops the staging table and leaves the destination unchanged.
 
 The plugin records imports in the `import_from_url_history` table in Datasette's internal database. Use `--internal internal.db` to keep the history and table metadata across restarts.
 
@@ -65,6 +65,8 @@ Use the original source column names for `pk`, `name.COLUMN`, `type.COLUMN` (`te
 Use `unpack=customer&pk=customer.id&name.customer.id=customer_id` to extract the keys of `customer` and use its `id` as the primary key named `customer_id`. Repeat `unpack` for multiple objects. To also keep the original, add `type.customer=text` for a new table or `name.customer=customer` for an existing one.
 
 Use `metadata.source_url=https://example.org/datasets/trees&metadata.source=City+Trees` to link to a dataset page. You can also prefill `metadata.title`, `metadata.description`, `metadata.license`, `metadata.license_url`, `metadata.about` and `metadata.about_url`. Existing table metadata takes priority over link suggestions.
+
+The progress bar uses bytes downloaded when the full response includes a usable `Content-Length`. Add `expected_rows=25000` to the fragment to supply a fallback row count. The import continues to the end of the file even if the count is off.
 
 Prefilled links keep the supplied download URL until you change it. The dialog keeps pasted URLs and custom headers out of the address bar. Avoid sharing signed URLs. If you generate links in code, use `URLSearchParams` to encode the values.
 
