@@ -4,6 +4,7 @@ import asyncio
 import ipaddress
 import re
 import socket
+import sys
 from contextlib import asynccontextmanager
 
 import httpcore2
@@ -179,9 +180,9 @@ def download_size(status, headers):
     return None
 
 
-async def body_chunks(response, preview, info):
+async def body_chunks(chunks, preview, info):
     left = PREVIEW_BYTES
-    async for chunk in response.aiter_stream():
+    async for chunk in chunks:
         if preview:
             if len(chunk) >= left:
                 info["truncated"] = True
@@ -191,13 +192,87 @@ async def body_chunks(response, preview, info):
         yield chunk
 
 
+async def _browser_chunks(reader):
+    while True:
+        async with asyncio.timeout(TIMEOUTS["read"]):
+            part = await reader.read()
+        if part.done:
+            return
+        yield part.value.to_bytes()
+
+
+@asynccontextmanager
+async def _browser_source(url, headers, preview, info):
+    # Emscripten's getaddrinfo returns synthetic private IPs. Only a browser
+    # can enforce Fetch's cross-origin rules and handle the real connection.
+    import js
+    from pyodide.ffi import JsException
+
+    if not (hasattr(js, "WorkerGlobalScope") or hasattr(js, "window")):
+        raise ImportProblem("Pyodide imports require a browser.")
+
+    controller = js.AbortController.new()
+    try:
+        # Recheck after the browser normalizes alternative IP spellings.
+        target = checked_url(js.URL.new(str(url)).href)
+        options = js.Object.new()
+        options.mode = "cors"
+        # Do not let a cached preview range satisfy the full import.
+        options.cache = "no-store"
+        options.credentials = "omit"
+        options.referrerPolicy = "no-referrer"
+        options.signal = controller.signal
+        # Fetch hides the Location of a manual redirect. We cannot validate
+        # its destination or safely decide which headers to forward.
+        options.redirect = "manual"
+        options.headers = js.Headers.new()
+        for name, value in headers.items():
+            options.headers.set(name, value)
+        if preview:
+            options.headers.set("Range", f"bytes=0-{PREVIEW_BYTES - 1}")
+        async with asyncio.timeout(TIMEOUTS["read"]):
+            response = await js.fetch(str(target), options)
+        if response.type == "opaqueredirect":
+            raise ImportProblem(
+                "The URL redirected. Use a direct data URL in the browser."
+            )
+        if response.status != 200 and not (preview and response.status == 206):
+            raise ImportProblem(f"The source returned HTTP {response.status}.")
+        fields = {
+            key: response.headers.get(key) or ""
+            for key in ("content-length", "content-range")
+        }
+        info["content_length"] = download_size(response.status, fields)
+        # Fetch decodes compressed bodies. Their wire size can be displayed in
+        # the preview, but it cannot measure progress through the decoded data.
+        encoding = response.headers.get("content-encoding") or "identity"
+        if not preview and encoding.lower() != "identity":
+            info["content_length"] = None
+        chunks = _browser_chunks(response.body.getReader())
+        yield (
+            body_chunks(chunks, preview, info),
+            response.headers.get("content-type") or "",
+        )
+    except JsException:
+        raise ImportProblem(
+            "The browser could not download the URL. Check the URL and whether the source allows CORS."
+        ) from None
+    finally:
+        # Also stop the download when the preview has enough rows or bytes.
+        controller.abort()
+
+
 @asynccontextmanager
 async def open_source(url, headers, *, preview, info, follow_redirects=True):
     """Yield (body chunk iterator, content type), closing even on early exit."""
     url = source_url(url, headers)
-    # A pool per fetch with no idle connections drops the socket on early
-    # exit, including HTTP/2 where closing a stream alone can leave it open.
     try:
+        if sys.platform == "emscripten":
+            async with _browser_source(url, headers, preview, info) as stream:
+                yield stream
+            return
+        # A pool per fetch with no idle connections drops the socket on early
+        # exit, including HTTP/2 where closing a stream alone can leave it open.
         async with httpcore2.AsyncConnectionPool(
             http2=True, network_backend=PublicNetwork(), max_keepalive_connections=0
         ) as pool:
@@ -246,10 +321,9 @@ async def open_source(url, headers, *, preview, info, follow_redirects=True):
                         raise ImportProblem(
                             "The server must support an uncompressed response."
                         )
-                    if preview:
-                        info["content_length"] = download_size(response.status, fields)
+                    info["content_length"] = download_size(response.status, fields)
                     yield (
-                        body_chunks(response, preview, info),
+                        body_chunks(response.aiter_stream(), preview, info),
                         fields.get("content-type", ""),
                     )
                     return

@@ -139,16 +139,17 @@ async def test_redirects_and_credentials(transport, scheme):
             httpcore2.Response(
                 307, headers={"Location": "https://storage.example.org/data"}
             ),
-            httpcore2.Response(200),
+            httpcore2.Response(200, headers={"Content-Length": "39874"}),
         ]
     )
+    info = {}
     async with network.open_source(
         f"{scheme}://example.org/data",
         {"Authorization": "Bearer foo", "X-Token": "key"},
         preview=False,
-        info={},
+        info=info,
     ):
-        pass
+        assert info["content_length"] == 39874
     assert len(closed) == 3
     for _, headers in calls[:2]:
         assert headers["Authorization"] == "Bearer foo"
