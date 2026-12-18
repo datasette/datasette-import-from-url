@@ -51,6 +51,8 @@ async def browser_app(tmp_path, monkeypatch):
                 yield b"id,label,unused,notes\n1,Paris,x,y\n"
             elif url.endswith("places.csv"):
                 yield b"id,label,unused\n1,Paris,x\n"
+            elif url.endswith("duplicates.csv"):
+                yield b"code,city\n1,Paris\n1,Lyon\n"
             elif url.endswith("stream.csv"):
                 yield b"city\n" + b"Paris\n" * (writer.BATCH_ROWS + 1)
                 if not preview:
@@ -162,6 +164,41 @@ async def test_create_then_upsert(browser_app):
         {"place_id": 1, "label": "Lyon"},
         {"place_id": 2, "label": "Nice"},
     ]
+
+
+async def test_back_to_preview_after_failed_import(browser_app):
+    page, dialog, db, fetches = browser_app
+    await page.goto(DATABASE + "#import-from-url?url=https://example.org/duplicates.csv")
+    await dialog.get_by_role("button", name="Preview rows").click()
+    name = dialog.get_by_label("Table name")
+    key = dialog.get_by_role("combobox", name="Primary key")
+    column = dialog.get_by_label("Name for city")
+    title = dialog.get_by_label("Title", exact=True)
+    start = dialog.get_by_role("button", name="Start import")
+    back = dialog.get_by_role("button", name="Back")
+    await name.fill("towns")
+    await key.select_option(label="code")
+    await column.fill("place")
+    await dialog.locator(".ifu-metadata summary").click()
+    await title.fill("French towns")
+    await start.click()
+    await expect(dialog.get_by_role("alert")).to_contain_text("duplicate key")
+    assert not await db.table_exists("towns")
+
+    await back.click()
+    await expect(dialog.get_by_role("alert")).not_to_be_visible()
+    await expect(name).to_have_value("towns")
+    await expect(key.locator("option:checked")).to_have_text("code")
+    await expect(column).to_have_value("place")
+    await expect(title).to_have_value("French towns")
+    await key.select_option(label="Add id (integer primary key)")
+    await start.click()
+    await dialog.get_by_role("link", name="View table").wait_for()
+    await expect(back).not_to_be_visible()
+    assert [preview for _, _, preview in fetches] == [True, False, False]
+    assert await db.primary_keys("towns") == ["id"]
+    rows = await db.execute("select id, code, place from towns order by id")
+    assert [tuple(row) for row in rows] == [(1, 1, "Paris"), (2, 1, "Lyon")]
 
 
 async def test_view_rows_and_cancel_import(browser_app):

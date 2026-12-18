@@ -407,6 +407,7 @@
       </div>`;
 
     const find = (selector) => dialog.querySelector(selector);
+    const form = find("form");
     const source = find(".ifu-source");
     const preview = find(".ifu-preview");
     const url = find(".ifu-source input[type=url]");
@@ -615,6 +616,15 @@
       else link.removeAttribute("href");
     }
 
+    function finishJob(canRetry) {
+      find("progress").hidden = find(".ifu-job p").hidden = true;
+      back.hidden = !canRetry;
+      if (!canRetry) {
+        original = readMetadata = readColumns = token = null;
+        form.reset();
+      }
+    }
+
     async function poll(statusUrl, retries = 0) {
       const status = find("[role=status]");
       try {
@@ -635,7 +645,7 @@
         tableLink(staging, data.staging_url);
         if (done) {
           error.hidden = true;
-          find("progress").hidden = find(".ifu-job p").hidden = true;
+          finishJob(data.status === "failed");
           if (data.error) showError(data.error);
           if (data.status === "completed") tableLink(find(".ifu-result"), data.table_url);
           return;
@@ -644,7 +654,7 @@
         if (controller.signal.aborted) return;
         if (retries === 3) {
           status.textContent = "Could not check progress. The import may still be running.";
-          find("progress").hidden = find(".ifu-job p").hidden = true;
+          finishJob(false);
           showError(e.message);
           return;
         }
@@ -655,7 +665,7 @@
       if (!controller.signal.aborted) timer = setTimeout(poll, 1000, statusUrl);
     }
 
-    find("form").onsubmit = async (event) => {
+    form.onsubmit = async (event) => {
       event.preventDefault();
       if (submit.disabled || submit.hidden) return;
       error.hidden = true;
@@ -684,13 +694,13 @@
             metadata: readMetadata(),
             ...readColumns(upsert.checked),
           });
-          original = readMetadata = readColumns = token = null;
-          find("form").reset();
-          find("form").remove();
+          // Keep the edited preview offscreen in case the job fails.
+          form.remove();
           dialog.classList.remove("ifu-wide");
           back.hidden = submit.hidden = true;
           close.textContent = "Close";
-          job.hidden = false;
+          job.hidden = find("progress").hidden = find(".ifu-job p").hidden = false;
+          cancel.disabled = false;
           find("[role=status]").textContent = "Waiting to start…";
           cancel.onclick = async () => {
             cancel.disabled = true;
@@ -714,10 +724,17 @@
         if (!job.hidden) close.focus();
       }
     };
-    back.onclick = () => showPreview(false);
+    back.onclick = () => {
+      if (job.hidden) return showPreview(false);
+      job.hidden = true;
+      job.before(form);
+      submit.hidden = false;
+      close.textContent = "Cancel";
+      showPreview(true);
+    };
     close.onclick = () => modal.requestClose();
     document.body.append(modal);
-    bindLink(find("form"), options, controller.signal);
+    bindLink(form, options, controller.signal);
     dialog.addEventListener("close", () => {
       controller.abort();
       clearTimeout(timer);
