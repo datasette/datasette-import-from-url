@@ -49,7 +49,7 @@ Add `#import-from-url` to a database or table URL to open the dialog. The link c
 
 Use the original source column names for `pk`, `name.COLUMN`, `type.COLUMN` (`text`, `integer` or `float`) and `skip`. Repeat `skip` to omit several columns. On a table page, `name.COLUMN` maps to an existing column. For JSON, use `format=json&json_key=features` to select an array.
 
-To share your settings, check **Include the source URL in the address bar** and copy the page URL after editing the preview. Custom headers stay private. Avoid sharing signed URLs. If you generate links in code, use `URLSearchParams` to encode the values.
+Prefilled links keep the supplied download URL until you change it. The dialog keeps pasted URLs and custom headers out of the address bar. Avoid sharing signed URLs. If you generate links in code, use `URLSearchParams` to encode the values.
 
 ## Permissions and security
 

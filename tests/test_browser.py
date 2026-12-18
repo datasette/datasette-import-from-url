@@ -214,7 +214,7 @@ async def test_link_json_and_navigation(browser_app):
     assert fetches == [(url, {}, True)] * 2
 
 
-async def test_share_edited_preview(browser_app):
+async def test_share_column_settings_without_pasted_url(browser_app):
     page, dialog, _, fetches = browser_app
     base = DATABASE + "?_size=10"
     await page.goto(base)
@@ -229,7 +229,6 @@ async def test_share_edited_preview(browser_app):
     )
     await dialog.get_by_label("Format").select_option("csv")
     await expect(page).to_have_url(base + "#import-from-url?format=csv")
-    await dialog.get_by_label("Include the source URL").check()
     await dialog.get_by_role("button", name="Preview rows").click()
     await dialog.get_by_label("Table name").fill("new places")
     await dialog.get_by_role("combobox", name="Primary key").select_option(label="id")
@@ -240,7 +239,6 @@ async def test_share_edited_preview(browser_app):
     await dialog.get_by_label("Type for notes").select_option("text")
     shared = page.url
     assert parse_qs(urlsplit(shared).fragment.split("?", 1)[1]) == {
-        "url": [source],
         "format": ["csv"],
         "table_name": ["new places"],
         "pk": ["id"],
@@ -256,6 +254,8 @@ async def test_share_edited_preview(browser_app):
     await expect(page).to_have_url(shared)
     await expect(dialog.get_by_label("Custom HTTP headers")).to_have_value("")
     assert fetches == [(source, {"Authorization": "Bearer private"}, True)]
+    await expect(dialog.get_by_label("URL", exact=True)).to_have_value("")
+    await dialog.get_by_label("URL", exact=True).fill(source)
     await dialog.get_by_role("button", name="Preview rows").click()
     await expect(dialog.get_by_label("Table name")).to_have_value("new places")
     await expect(dialog.locator(".ifu-pk option:checked")).to_have_text("City & ID")

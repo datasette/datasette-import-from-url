@@ -261,7 +261,6 @@
               <input type="url" required placeholder="https://example.com/data.csv" spellcheck="false" autocapitalize="none" aria-describedby="ifu-help">
             </label>
             <p id="ifu-help">The preview stops at 20 rows or 1 MB, whichever comes first.</p>
-            <label class="ifu-share"><input type="checkbox"> Include the source URL in the address bar</label>
             <div class="ifu-pair">
               <label>Format
                 <select class="ifu-format">
@@ -311,8 +310,7 @@
     const find = (selector) => dialog.querySelector(selector);
     const source = find(".ifu-source");
     const preview = find(".ifu-preview");
-    const url = find("input[type=url]");
-    const includeUrl = find(".ifu-share input");
+    const url = find(".ifu-source input[type=url]");
     const format = find(".ifu-format");
     const key = find(".ifu-key");
     const name = find(".ifu-name");
@@ -326,14 +324,12 @@
     let timer, original, token, readColumns;
     find(".modal-meta").textContent = table === null ? database : `${database}.${table}`;
     url.value = options.get("url") || "";
-    includeUrl.checked = !!url.value;
-    // A pasted source may be a private signed URL. Keep it out of browser
-    // history unless the user chooses to include it.
-    function syncUrl() {
-      if (includeUrl.checked && url.value) options.set("url", url.value);
-      else options.delete("url");
-    }
-    url.oninput = includeUrl.onchange = syncUrl;
+    // Keep URLs supplied by prefilled links. Never put a pasted URL in history.
+    url.oninput = () => {
+      const previous = options.get("url") || original?.url;
+      if (!previous || url.value === previous) return;
+      options.delete("url");
+    };
     format.value = options.get("format") || "auto";
     if (!format.value) format.value = "auto";
     key.value = options.get("json_key") || "";
