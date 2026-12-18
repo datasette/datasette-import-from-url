@@ -123,10 +123,14 @@ async def test_plugin_is_installed(ds):
     ],
 )
 async def test_action_menus_and_permissions(ds, download, actor, allowed):
-    for table in (None, "cities"):
+    for table, description in (
+        (None, "Create a new table from CSV, TSV or JSON."),
+        ("cities", "Add rows to this table from CSV, TSV or JSON."),
+    ):
         page = await ds.client.get("/data" + ("/cities" if table else ""), actor=actor)
         assert page.status_code == 200
         assert ("data-import-from-url=" in page.text) == allowed
+        assert (description in page.text) == allowed
         response = await ds.client.post(
             BASE + "/preview", json=dict(REQUEST, table=table), actor=actor
         )

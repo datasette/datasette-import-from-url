@@ -47,7 +47,17 @@ def action(ds, actor, database, table=None):
         attrs = {"data-import-from-url": ds.urls.path(BASE), "data-database": database}
         if table is not None:
             attrs["data-table"] = table
-        return [{"type": "button", "label": "Import from URL", "attrs": attrs}]
+            description = "Add rows to this table from CSV, TSV or JSON."
+        else:
+            description = "Create a new table from CSV, TSV or JSON."
+        return [
+            {
+                "type": "button",
+                "label": "Import from URL",
+                "description": description,
+                "attrs": attrs,
+            }
+        ]
 
     return actions
 
