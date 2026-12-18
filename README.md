@@ -21,6 +21,8 @@ To try it locally, run this command and open the one-time sign-in link it prints
 datasette serve --create data.db --internal internal.db --root
 ```
 
+In [Datasette Lite](https://lite.datasette.io/), use `?root=1&install=datasette/datasette-import-from-url`. On versions without the [fallback wheel index](https://github.com/simonw/datasette-lite/pull/108), add a CORS-accessible pure Python wheel for `aiocsv>=1.3` as the first `install=` parameter. The browser streams downloads using Fetch. Use a direct URL that allows cross-origin requests from Lite. Redirects are refused.
+
 ## Usage
 
 1. Open a database page to create a table or a table page to add rows. Choose **Import from URL** from the actions menu.
@@ -72,7 +74,7 @@ Only grant `import-from-url` to trusted users. Even a preview makes a request fr
 
 The plugin manages staging tables without requiring `create-table`. Only the importing actor can browse their staging table through Datasette's table pages and API. Anyone with `execute-sql` can query the whole database, including staging tables.
 
-The plugin only accepts public HTTP and HTTPS URLs on their default ports. Anyone who can read the destination table can see the imported data, even if the source required authentication.
+The plugin accepts HTTP and HTTPS URLs on their default ports and rejects private IP literals. On a server it also checks the resolved IP addresses. In Datasette Lite the browser handles DNS and the plugin cannot inspect the resolved addresses. Anyone who can read the destination table can see the imported data, even if the source required authentication.
 
 ## Development
 
