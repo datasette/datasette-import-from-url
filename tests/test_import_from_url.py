@@ -7,7 +7,7 @@ import pytest_asyncio
 from datasette.app import Datasette
 from datasette.resources import TableResource
 
-from datasette_import_from_url import BASE, source, writer
+from datasette_import_from_url import BASE, jobs, source, writer
 
 pytestmark = pytest.mark.asyncio
 ROOT = {"id": "root"}
@@ -69,6 +69,8 @@ def download(monkeypatch):
     @asynccontextmanager
     async def open_source(url, headers, *, preview, info, follow_redirects=True):
         state["requests"].append((url, headers, preview))
+        if not preview and "length" in state:
+            info["content_length"] = state["length"]
 
         async def chunks():
             if not preview and "wait" in state:
@@ -158,6 +160,60 @@ async def test_action_menus_and_permissions(ds, download, actor, allowed):
     assert len(download["requests"]) == (2 if allowed else 0)
 
 
+async def test_history_upgrade(ds):
+    def upgrade(conn):
+        conn.execute(
+            "create table import_from_url_history (database_name text, "
+            "staging_table text, finished_at text)"
+        )
+        conn.execute(
+            "insert into import_from_url_history (database_name) values ('old')"
+        )
+        jobs._setup_history(conn)
+        jobs._setup_history(conn)
+        return tuple(
+            conn.execute(
+                "select database_name, bytes_read, content_length from import_from_url_history"
+            ).fetchone()
+        )
+
+    assert await ds.get_database("data").execute_write_fn(upgrade) == ("old", 0, None)
+
+
+async def test_download_progress_before_first_batch(ds, download):
+    # Count raw bytes even when the first chunk splits a UTF-8 character.
+    first = b"\xef\xbb\xbfid,city\n1,Bogot\xc3"
+    data = first + b"\xa1\n2,Lima\n"
+    download.update(
+        data=data,
+        length=len(data),
+        size=len(first),
+        paused=asyncio.Event(),
+        resume=asyncio.Event(),
+    )
+    url = await start(ds, confirmation(await preview(ds)))
+    try:
+        await asyncio.wait_for(download["paused"].wait(), timeout=3)
+        status = (await ds.client.get(url, actor=ROOT)).json()
+        assert status["status"] == "running"
+        assert status["bytes_read"] == len(first)
+        assert status["content_length"] == len(data)
+        assert status["row_count"] == 0 and "staging_url" not in status
+    finally:
+        download["resume"].set()
+    result = await finish(ds, url)
+    assert result["status"] == "completed" and result["row_count"] == 2
+    assert result["bytes_read"] == result["content_length"] == len(data)
+
+
+@pytest.mark.parametrize("length", [0, 1, 2**64])
+async def test_unusable_length_is_ignored(ds, download, length):
+    download["length"] = length
+    result = await finish(ds, await start(ds, confirmation(await preview(ds))))
+    assert result["status"] == "completed" and result["row_count"] == 2
+    assert "content_length" not in result
+
+
 async def test_background_import_and_redaction(ds, download):
     download["wait"] = asyncio.Event()
     result = await preview(ds, actor=EDITOR)
@@ -177,6 +233,9 @@ async def test_background_import_and_redaction(ds, download):
     assert await finish(ds, url, EDITOR) == {
         "status": "completed",
         "row_count": 2,
+        "table_name": "cities_1",
+        "format": "csv",
+        "source_origin": "https://example.org",
         "table_url": "/data/cities_1",
         "error": None,
     }
