@@ -32,10 +32,10 @@ build-backend = "setuptools.build_meta"
 
 
 [project.urls]
-Homepage = "https://github.com/simonw/datasette-import-from-url"
-Changelog = "https://github.com/simonw/datasette-import-from-url/releases"
-Issues = "https://github.com/simonw/datasette-import-from-url/issues"
-CI = "https://github.com/simonw/datasette-import-from-url/actions"
+Homepage = "https://github.com/datasette/datasette-import-from-url"
+Changelog = "https://github.com/datasette/datasette-import-from-url/releases"
+Issues = "https://github.com/datasette/datasette-import-from-url/issues"
+CI = "https://github.com/datasette/datasette-import-from-url/actions"
 
 [project.entry-points.datasette]
 import_from_url = "datasette_import_from_url"
