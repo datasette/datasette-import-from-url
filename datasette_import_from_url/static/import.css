@@ -61,19 +61,30 @@ dialog.import-from-url [hidden] {
   box-sizing: border-box;
   display: block;
   margin-top: 5px;
-  border: 1px solid #bdcfe2;
+  border: 1px solid var(--rule);
   border-radius: 5px;
   padding: 8px 10px;
   font: inherit;
   font-weight: 400;
+  line-height: 1.35;
   color: var(--ink);
   background: var(--card);
   width: 100%;
 }
 
+/* Match Datasette's Alter Table controls, including native selects in Safari. */
+.import-from-url :where(input:not([type="checkbox"]), select) {
+  min-width: 0;
+  min-height: 46px;
+}
+
+.import-from-url select {
+  height: 46px;
+}
+
 .import-from-url :is(input, select, textarea):focus {
   border-color: var(--accent);
-  outline: 3px solid rgba(26, 86, 219, 0.15);
+  outline: 3px solid rgba(26, 86, 219, 0.12);
 }
 
 .import-from-url textarea {
@@ -116,7 +127,6 @@ dialog.import-from-url [hidden] {
 
 .import-from-url th :is(input, select) {
   min-width: 8.5rem;
-  padding: 4px 6px;
 }
 
 .import-from-url .ifu-skip {
