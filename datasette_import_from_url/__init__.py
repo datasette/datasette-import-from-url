@@ -5,7 +5,7 @@ from jinja2.filters import do_filesizeformat
 from pydantic import ValidationError
 
 from .errors import ImportProblem
-from .jobs import actor_id, cancel_job, enqueue, setup_history
+from .jobs import actor_id, enqueue, request_stop, setup_history
 from .metadata import TableMetadata, default_source_url
 from .network import source_url
 from .permissions import Denied, authorized, make_plan, target_columns
@@ -65,7 +65,7 @@ def register_routes():
         (BASE + "/preview$", preview_view),
         (BASE + "/start$", start_view),
         (BASE + "/jobs/(?P<job_id>[0-9a-f]{32})$", status_view),
-        (BASE + "/jobs/(?P<job_id>[0-9a-f]{32})/cancel$", cancel_view),
+        (BASE + "/jobs/(?P<job_id>[0-9a-f]{32})/(?P<action>cancel|stop)$", stop_view),
     ]
 
 
@@ -244,7 +244,7 @@ async def owned_job(datasette, request):
     return row
 
 
-async def cancel_view(datasette, request):
+async def stop_view(datasette, request):
     if request.method != "POST":
         return respond({"error": "POST required."}, 405)
     if (
@@ -255,9 +255,15 @@ async def cancel_view(datasette, request):
     row = await owned_job(datasette, request)
     if row is None:
         return respond({"error": "Import not found."}, 404)
-    if not await cancel_job(datasette, row["id"]):
-        return respond({"error": "This import can no longer be cancelled."}, 409)
-    return respond({"status": "cancelling"}, 202)
+    keep = request.url_vars["action"] == "stop"
+    if not await request_stop(datasette, row["id"], keep=keep):
+        message = (
+            "There are no rows to keep yet, or the import is already finishing."
+            if keep
+            else "This import can no longer be cancelled."
+        )
+        return respond({"error": message}, 409)
+    return respond({"status": "stopping" if keep else "cancelling"}, 202)
 
 
 async def status_view(datasette, request):
@@ -267,7 +273,7 @@ async def status_view(datasette, request):
     if row is None:
         return respond({"error": "Import not found."}, 404)
     table_url = None
-    if row["status"] == "completed" and await datasette.allowed(
+    if row["status"] in ("completed", "stopped") and await datasette.allowed(
         action="view-table",
         actor=request.actor,
         resource=TableResource(row["database_name"], row["table_name"]),

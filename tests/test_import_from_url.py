@@ -124,7 +124,12 @@ async def finish(ds, status_url, actor=ROOT):
         while True:
             response = await ds.client.get(status_url, actor=actor)
             assert response.status_code == 200, response.text
-            if response.json()["status"] in ("completed", "failed", "cancelled"):
+            if response.json()["status"] in (
+                "completed",
+                "stopped",
+                "failed",
+                "cancelled",
+            ):
                 return response.json()
             await asyncio.sleep(0.01)
 
@@ -199,6 +204,9 @@ async def test_download_progress_before_first_batch(ds, download):
         assert status["bytes_read"] == len(first)
         assert status["content_length"] == len(data)
         assert status["row_count"] == 0 and "staging_url" not in status
+        # No committed rows to keep yet. The download should continue.
+        response = await ds.client.post(url + "/stop", json={}, actor=ROOT)
+        assert response.status_code == 409
     finally:
         download["resume"].set()
     result = await finish(ds, url)
@@ -540,8 +548,115 @@ async def test_unpack_late_invalid_object_rolls_back(ds, download):
     assert [tuple(row) for row in rows] == [(1, "Old")]
 
 
-@pytest.mark.parametrize("cancel", [True, False])
-async def test_live_upsert_batches(ds, download, monkeypatch, cancel):
+@pytest.mark.parametrize("name_taken", [False, True])
+async def test_stop_and_keep_new_table(ds, download, monkeypatch, name_taken):
+    monkeypatch.setattr(writer, "BATCH_ROWS", 2)
+    # Two batches have committed. The fifth row is buffered in memory and
+    # the sixth hasn't arrived. The last progress report may be behind.
+    first = b"id,name\n1,London\n2,Tokyo\n3,Rome\n4,Lima\n5,Paris\n"
+    download.update(
+        data=first + b"6,Berlin\n",
+        size=len(first),
+        paused=asyncio.Event(),
+        resume=asyncio.Event(),
+    )
+    data = confirmation(await preview(ds, actor=EDITOR))
+    data.update(table_name="towns", pk="id", metadata={"title": "Town names"})
+    url = await start(ds, data, EDITOR)
+    await asyncio.wait_for(download["paused"].wait(), timeout=3)
+    db = ds.get_database("data")
+    if name_taken:
+        await db.execute_write("create table towns (original text)")
+    assert (await ds.client.get(url + "/stop", actor=EDITOR)).status_code == 405
+    assert (
+        await ds.client.post(url + "/stop", data={"x": "y"}, actor=EDITOR)
+    ).status_code == 415
+    assert (await ds.client.post(url + "/stop", json={}, actor=ROOT)).status_code == 404
+    response = await ds.client.post(url + "/stop", json={}, actor=EDITOR)
+    assert response.status_code == 202 and response.json()["status"] == "stopping"
+    # Once the choice is accepted, neither a retry nor discard can override it.
+    for action in ("stop", "cancel"):
+        response = await ds.client.post(f"{url}/{action}", json={}, actor=EDITOR)
+        assert response.status_code == 409
+
+    result = await finish(ds, url, EDITOR)
+    assert download["closed"] and not download["resume"].is_set()
+    assert set(await db.table_names()) == {"cities", "towns"}
+    metadata = await ds.get_resource_metadata("data", "towns")
+    if name_taken:
+        assert result["status"] == "failed" and not result["table_url"]
+        assert await db.table_columns("towns") == ["original"]
+        assert not metadata
+    else:
+        assert result["status"] == "stopped" and result["row_count"] == 4
+        assert result["table_url"] == "/data/towns" and "staging_url" not in result
+        assert metadata == {"title": "Town names"}
+        assert await db.primary_keys("towns") == ["id"]
+        rows = await db.execute("select name from towns order by id")
+        assert [row[0] for row in rows] == ["London", "Tokyo", "Rome", "Lima"]
+
+
+async def test_stop_during_queued_batch(ds, download, monkeypatch):
+    # Once queued, a batch can still commit after the owner clicks Stop.
+    monkeypatch.setattr(writer, "BATCH_ROWS", 1)
+    db = ds.get_database("data")
+    real_write = db.execute_write_fn
+    started, release = asyncio.Event(), asyncio.Event()
+    writes = 0
+
+    async def hold_second_write(fn, *args, **kwargs):
+        nonlocal writes
+        writes += 1
+        if writes == 2:
+            started.set()
+            await release.wait()
+        return await real_write(fn, *args, **kwargs)
+
+    monkeypatch.setattr(db, "execute_write_fn", hold_second_write)
+    download["data"] = b"city\nLondon\nTokyo\nParis\n"
+    url = await start(ds, confirmation(await preview(ds)))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=3)
+        assert (await ds.client.get(url, actor=ROOT)).json()["row_count"] == 1
+        response = await ds.client.post(url + "/stop", json={}, actor=ROOT)
+        assert response.status_code == 202
+    finally:
+        release.set()
+    result = await finish(ds, url)
+    assert result["status"] == "stopped" and result["row_count"] == 2
+    assert [
+        r[0] for r in await db.execute("select city from cities_1 order by id")
+    ] == ["London", "Tokyo"]
+
+
+async def test_stop_rechecks_permissions(ds, download, monkeypatch):
+    monkeypatch.setattr(writer, "BATCH_ROWS", 1)
+    first = b"id,name\n1,London\n"
+    download.update(
+        data=first + b"2,Paris\n",
+        size=len(first),
+        paused=asyncio.Event(),
+        resume=asyncio.Event(),
+    )
+    body = dict(REQUEST, table="cities")
+    data = confirmation(await preview(ds, body), body)
+    url = await start(ds, dict(data, upsert=True))
+    await asyncio.wait_for(download["paused"].wait(), timeout=3)
+
+    async def deny(*args, **kwargs):
+        raise jobs.ImportProblem("Permission revoked")
+
+    monkeypatch.setattr(jobs, "authorized", deny)
+    assert (await ds.client.post(url + "/stop", json={}, actor=ROOT)).status_code == 202
+    result = await finish(ds, url)
+    assert result["status"] == "failed" and "revoked" in result["error"]
+    db = ds.get_database("data")
+    assert await db.table_names() == ["cities"]
+    assert (await db.execute("select name from cities")).single_value() == "Old"
+
+
+@pytest.mark.parametrize("action", ["cancel", "stop", "finish"])
+async def test_live_upsert_batches(ds, download, monkeypatch, action):
     monkeypatch.setattr(writer, "BATCH_ROWS", 2)
     first = b"id,name\n1,London\n2,Tokyo\n"
     download.update(
@@ -578,10 +693,17 @@ async def test_live_upsert_batches(ds, download, monkeypatch, cancel):
         return (await ds.client.post(url + "/cancel", actor=actor, json={})).status_code
 
     assert await request_cancel(EDITOR) == 404
-    if cancel:
+    if action == "cancel":
         assert await request_cancel(ROOT) == 202
         assert (await finish(ds, url))["status"] == "cancelled"
         assert await cities() == [(1, "Old"), (4, "Other writer")]
+    elif action == "stop":
+        response = await ds.client.post(url + "/stop", json={}, actor=ROOT)
+        assert response.status_code == 202
+        result = await finish(ds, url)
+        assert result["status"] == "stopped" and result["row_count"] == 2
+        assert result["table_url"] == "/data/cities"
+        assert await cities() == [(1, "London"), (2, "Tokyo"), (4, "Other writer")]
     else:
         download["resume"].set()
         assert (await finish(ds, url))["status"] == "completed"
@@ -596,7 +718,8 @@ async def test_live_upsert_batches(ds, download, monkeypatch, cancel):
     assert not await db.table_exists(name)
 
 
-async def test_append_without_create_permission(ds, download, monkeypatch):
+@pytest.mark.parametrize("stop", [True, False])
+async def test_append_without_create_permission(ds, download, monkeypatch, stop):
     response = await ds.client.post(BASE + "/preview", json=REQUEST, actor=APPENDER)
     assert response.status_code == 403
     monkeypatch.setattr(writer, "BATCH_ROWS", 1)
@@ -624,11 +747,20 @@ async def test_append_without_create_permission(ds, download, monkeypatch):
     assert (
         await ds.client.post(url + "/cancel", actor=APPENDER, data={"x": "y"})
     ).status_code == 415
-    download["resume"].set()
-    assert (await finish(ds, url, APPENDER))["status"] == "completed"
+    if stop:
+        response = await ds.client.post(url + "/stop", json={}, actor=APPENDER)
+        assert response.status_code == 202
+    else:
+        download["resume"].set()
+    result = await finish(ds, url, APPENDER)
+    assert result["status"] == ("stopped" if stop else "completed")
+    assert result["row_count"] == (1 if stop else 2)
     db = ds.get_database("data")
     assert await db.table_names() == ["cities"]
-    assert (await db.execute("select count(*) from cities")).single_value() == 3
+    rows = await db.execute("select name from cities order by id")
+    assert [row[0] for row in rows] == (
+        ["Old", "Paris"] if stop else ["Old", "Paris", "Lagos"]
+    )
 
 
 async def test_cancel_during_download(ds, download, monkeypatch):
@@ -678,9 +810,9 @@ async def test_cancel_too_late_to_stop_publication(ds, download, monkeypatch):
     await asyncio.wait_for(publishing.wait(), timeout=3)
     try:
         assert (await ds.client.get(url, actor=ROOT)).json()["status"] == "writing"
-        assert (
-            await ds.client.post(url + "/cancel", json={}, actor=ROOT)
-        ).status_code == 409
+        for action in ("stop", "cancel"):
+            response = await ds.client.post(f"{url}/{action}", json={}, actor=ROOT)
+            assert response.status_code == 409
     finally:
         proceed.set()
     assert (await finish(ds, url))["status"] == "completed"
