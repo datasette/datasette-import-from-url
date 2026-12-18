@@ -178,6 +178,49 @@ async def test_create_then_upsert(browser_app):
     ]
 
 
+async def test_confirm_before_discarding_import(browser_app):
+    page, dialog, db, fetches = browser_app
+    await page.goto(DATABASE + "#import-from-url")
+    await expect(dialog).to_be_visible()
+    confirm = page.get_by_role("alertdialog", name="Discard this import setup?")
+    # An untouched form can close immediately.
+    await page.mouse.click(2, 2)
+    await expect(page).to_have_url(DATABASE)
+    await expect(confirm).not_to_be_visible()
+
+    await page.goto(DATABASE + "#import-from-url?url=https://example.org/places.csv")
+    await dialog.locator(".ifu-source summary").click()
+    headers = dialog.get_by_label("Custom HTTP headers")
+    await headers.fill("Authorization: Bearer sample")
+    await page.mouse.click(2, 2)
+    await confirm.get_by_role("button", name="Keep editing").click()
+    await expect(headers).to_have_value("Authorization: Bearer sample")
+    assert "sample" not in page.url
+    assert not fetches
+
+    await dialog.get_by_role("button", name="Preview rows").click()
+    name = dialog.get_by_label("Table name")
+    await name.fill("towns")
+    await dialog.get_by_label("Name for label").fill("city")
+    await page.mouse.click(2, 2)
+    await confirm.get_by_role("button", name="Keep editing").click()
+    await expect(name).to_have_value("towns")
+    await expect(dialog.get_by_label("Name for label")).to_have_value("city")
+    assert len(fetches) == 1
+    await page.mouse.click(2, 2)
+    await confirm.get_by_role("button", name="Discard").click()
+    await expect(page).to_have_url(DATABASE)
+    await expect(dialog).not_to_be_visible()
+    assert not await db.table_exists("towns")
+
+    # The explicit Cancel button has the same behavior as Datasette's Insert.
+    await page.goto(DATABASE + "#import-from-url")
+    await dialog.get_by_label("URL", exact=True).fill("https://example.org/places.csv")
+    await dialog.get_by_role("button", name="Cancel", exact=True).click()
+    await expect(page).to_have_url(DATABASE)
+    await expect(confirm).not_to_be_visible()
+
+
 async def test_back_to_preview_after_failed_import(browser_app):
     page, dialog, db, fetches = browser_app
     await page.goto(
@@ -198,6 +241,9 @@ async def test_back_to_preview_after_failed_import(browser_app):
     await start.click()
     await expect(dialog.get_by_role("alert")).to_contain_text("duplicate key")
     assert not await db.table_exists("towns")
+    await page.mouse.click(2, 2)
+    confirm = page.get_by_role("alertdialog")
+    await confirm.get_by_role("button", name="Keep editing").click()
 
     # Simulate returning from the staging table with the failed job in history.
     await page.evaluate(
@@ -218,6 +264,23 @@ async def test_back_to_preview_after_failed_import(browser_app):
     assert await db.primary_keys("towns") == ["id"]
     rows = await db.execute("select id, code, place from towns order by id")
     assert [tuple(row) for row in rows] == [(1, 1, "Paris"), (2, 1, "Lyon")]
+
+
+async def test_backdrop_leaves_background_job_running(browser_app, finish_stream):
+    page, dialog, db, _ = browser_app
+    await page.goto(DATABASE + "#import-from-url?url=https://example.org/stream.csv")
+    await dialog.get_by_role("button", name="Preview rows").click()
+    await dialog.get_by_label("Table name").fill("towns")
+    await dialog.get_by_role("button", name="Start import").click()
+    await expect(dialog.get_by_role("link", name="View rows so far")).to_be_visible()
+    await page.mouse.click(2, 2)
+    await expect(page).to_have_url(DATABASE)
+    await expect(page.get_by_role("alertdialog")).not_to_be_visible()
+    finish_stream.set()
+    async with asyncio.timeout(5):
+        while not await db.table_exists("towns"):
+            await asyncio.sleep(0.01)
+    assert (await db.execute("select count(*) from towns")).single_value() == 1001
 
 
 async def test_view_rows_and_cancel_import(browser_app):
@@ -425,6 +488,7 @@ async def test_link_json_and_navigation(browser_app):
         await expect(dialog.get_by_role("cell", name="Rome")).to_be_visible()
         await expect(dialog.locator(".ifu-pk option:checked")).to_have_text("city")
     await page.keyboard.press("Escape")
+    await page.get_by_role("alertdialog").get_by_role("button", name="Discard").click()
     await expect(dialog).not_to_be_visible()
     await expect(page).to_have_url(base)
     assert fetches == [(url, {}, True)] * 2

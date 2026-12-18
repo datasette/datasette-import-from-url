@@ -817,6 +817,20 @@
       // A fresh page reached via browser Back has no in-memory preview.
       showPreview(!!token);
     };
+    // Match Insert's implicit dismissals. An explicit Cancel is intentional,
+    // and closing a running job just leaves it working in the background.
+    const sourceFields = [...source.querySelectorAll("input, select, textarea")];
+    const initialValues = sourceFields.map((field) => field.value);
+    modal.beforeClose = (reason) => {
+      if (reason === "cancel" || (!job.hidden && back.hidden)) return true;
+      if (!token && sourceFields.every((field, i) => field.value === initialValues[i])) return true;
+      return DatasetteModal.confirm({
+        message: "Discard this import setup?",
+        confirmLabel: "Discard",
+        cancelLabel: "Keep editing",
+        danger: true,
+      });
+    };
     close.onclick = () => modal.requestClose();
     document.body.append(modal);
     bindLink(form, options, controller.signal);
