@@ -1,4 +1,47 @@
 (() => {
+  const route = /^#import-from-url(?:\?(.*))?$/;
+  let activeModal;
+
+  // The page and its permission-checked action determine the destination.
+  // Only carry editable settings across the two steps, never headers or tokens.
+  function linkOptions(query, existing) {
+    const options = new URLSearchParams(query);
+    const fields = existing ? ["upsert"] : ["table_name", "pk"];
+    fields.push("url", "format", "json_key", "skip");
+    for (const key of new Set(options.keys())) {
+      if (fields.includes(key) || key.startsWith("name.") || (!existing && key.startsWith("type.")))
+        continue;
+      options.delete(key);
+    }
+    return options;
+  }
+
+  function bindLink(form, options, signal) {
+    let hash = location.hash;
+    let timeout;
+    function update() {
+      clearTimeout(timeout);
+      // Don't let a delayed edit overwrite Back, Forward or another dialog.
+      if (signal.aborted || !form.isConnected || location.hash !== hash) return;
+      const next = "#import-from-url" + (options.size ? "?" + options : "");
+      if (hash !== next) {
+        history.replaceState(history.state, "", next);
+        hash = location.hash;
+      }
+    }
+    // Field handlers update options immediately. Batch address bar updates
+    // while typing, then flush when leaving the field or copying the link.
+    form.addEventListener("input", () => {
+      clearTimeout(timeout);
+      timeout = setTimeout(update, 600);
+    });
+    form.addEventListener("change", update);
+    form.addEventListener("submit", update);
+    window.addEventListener("blur", update, { signal });
+    signal.addEventListener("abort", () => clearTimeout(timeout));
+    update();
+  }
+
   function readHeaders(text, url) {
     const headers = Object.create(null);
     const names = new Set();
@@ -36,7 +79,7 @@
   }
 
   function destinationOptions(select, name, targets, lazy) {
-    const match = targets.get(name.toLowerCase());
+    const match = targets.get(name?.toLowerCase());
     function populate() {
       const selected = select.value;
       select.replaceChildren();
@@ -54,7 +97,15 @@
     }
   }
 
-  function previewTable(table, pk, { columns, rows, target_columns: targets, pk: suggested }) {
+  function previewTable(table, pk, data, options, warnings) {
+    const { columns, rows, target_columns: targets, pk: suggested } = data;
+    const skipped = new Set(options.getAll("skip"));
+    const sources = new Set(columns.map((c) => c.name));
+    for (const [key, value] of options) {
+      if (key !== "skip" && !key.startsWith("name.") && !key.startsWith("type.")) continue;
+      const source = key === "skip" ? value : key.slice(key.indexOf(".") + 1);
+      if (!sources.has(source)) warnings.add(`No source column “${source}”.`);
+    }
     table.replaceChildren();
     const head = table.createTHead().insertRow();
     const body = table.createTBody();
@@ -72,24 +123,38 @@
       head.append(th);
       const select = document.createElement("select");
       const input = document.createElement("input");
+      const mapped = options.get("name." + name);
       if (targets) {
         th.textContent = name;
         select.setAttribute("aria-label", `Destination for ${name}`);
-        destinationOptions(select, name, destinations, columns.length * targets.length > 20000);
+        const target = skipped.has(name) ? null : mapped ?? name;
+        destinationOptions(select, target, destinations, columns.length * targets.length > 20000);
+        if (mapped !== null && target !== null && !select.value) {
+          warnings.add(`No destination “${mapped}” for “${name}”.`);
+        }
       } else {
-        input.value = name;
+        input.value = mapped ?? name;
         input.size = 10;
         input.maxLength = 1024;
         input.title = `Source column “${name}”`;
         input.required = true;
         input.spellcheck = false;
         input.setAttribute("aria-label", `Name for ${name}`);
-        input.addEventListener("input", updateKeys);
+        input.oninput = () => {
+          options.set("name." + name, input.value);
+          updateKeys();
+        };
         th.append(input);
         select.setAttribute("aria-label", `Type for ${name}`);
         for (const type of ["text", "integer", "float"]) select.add(new Option(type, type));
         select.add(new Option("Skip column", ""));
-        select.value = type;
+        const requested = options.get("type." + name);
+        select.value = requested ?? type;
+        if (!select.value) {
+          warnings.add(`Unknown type for “${name}”.`);
+          select.value = type;
+        }
+        if (skipped.has(name)) select.value = "";
       }
       th.append(select);
       return { source: name, input, select };
@@ -128,21 +193,31 @@
       }
     }
 
-    controls.forEach(({ input, select }, i) => {
+    controls.forEach(({ source, input, select }, i) => {
       function showSkipped() {
         input.disabled = !select.value;
         for (const row of table.rows) row.cells[i].classList.toggle("ifu-skip", !select.value);
       }
       showSkipped();
       select.onchange = () => {
+        if (select.value) {
+          options.delete("skip", source);
+          options.set((targets ? "name." : "type.") + source, select.value);
+        } else {
+          options.append("skip", source);
+          if (!targets && pk.value === String(i)) options.set("pk", "");
+        }
         showSkipped();
         if (!targets) updateKeys();
       };
     });
     if (!targets) {
       updateKeys();
-      const index = columns.findIndex((c) => c.name === suggested);
-      pk.value = index < 0 ? "" : String(index);
+      const key = options.get("pk") ?? suggested;
+      const index = controls.findIndex((c) => c.source === key && c.select.value);
+      if (key && index < 0 && options.has("pk")) warnings.add(`Cannot use “${key}” as primary key.`);
+      pk.value = !key || index < 0 ? "" : String(index);
+      pk.onchange = () => options.set("pk", controls[pk.value]?.source ?? "");
     }
 
     return (upsert) => {
@@ -167,8 +242,9 @@
     };
   }
 
-  function openImport(button) {
+  function openImport(button, query) {
     const { importFromUrl: base, database, table = null } = button.dataset;
+    const options = linkOptions(query, table !== null);
     const modal = DatasetteModal.create();
     const dialog = modal.dialog;
     dialog.className = "import-from-url";
@@ -185,6 +261,7 @@
               <input type="url" required placeholder="https://example.com/data.csv" spellcheck="false" autocapitalize="none" aria-describedby="ifu-help">
             </label>
             <p id="ifu-help">The preview stops at 20 rows or 1 MB, whichever comes first.</p>
+            <label class="ifu-share"><input type="checkbox"> Include the source URL in the address bar</label>
             <div class="ifu-pair">
               <label>Format
                 <select class="ifu-format">
@@ -235,6 +312,7 @@
     const source = find(".ifu-source");
     const preview = find(".ifu-preview");
     const url = find("input[type=url]");
+    const includeUrl = find(".ifu-share input");
     const format = find(".ifu-format");
     const key = find(".ifu-key");
     const name = find(".ifu-name");
@@ -247,9 +325,28 @@
     const controller = new AbortController();
     let timer, original, token, readColumns;
     find(".modal-meta").textContent = table === null ? database : `${database}.${table}`;
-    format.onchange = () => {
+    url.value = options.get("url") || "";
+    includeUrl.checked = !!url.value;
+    // A pasted source may be a private signed URL. Keep it out of browser
+    // history unless the user chooses to include it.
+    function syncUrl() {
+      if (includeUrl.checked && url.value) options.set("url", url.value);
+      else options.delete("url");
+    }
+    url.oninput = includeUrl.onchange = syncUrl;
+    format.value = options.get("format") || "auto";
+    if (!format.value) format.value = "auto";
+    key.value = options.get("json_key") || "";
+    function syncFormat() {
       key.parentElement.hidden = ["csv", "tsv"].includes(format.value);
-    };
+      if (format.value === "auto") options.delete("format");
+      else options.set("format", format.value);
+      if (!key.parentElement.hidden && key.value) options.set("json_key", key.value);
+      else options.delete("json_key");
+    }
+    key.oninput = format.onchange = syncFormat;
+    syncFormat();
+    name.oninput = () => options.set("table_name", name.value);
 
     function showError(message) {
       error.textContent = message;
@@ -269,7 +366,8 @@
 
     function display(data) {
       token = data.token;
-      name.value = data.table_name;
+      const warnings = new Set();
+      name.value = options.get("table_name") ?? data.table_name;
       find(".ifu-preview .ifu-pair").hidden = name.disabled = table !== null;
       const count = data.rows.length;
       const parts = [
@@ -282,22 +380,30 @@
       }
       find(".ifu-summary").textContent = parts.join(" · ");
       upsert.parentElement.hidden = !data.can_upsert;
-      upsert.checked = false;
+      const requested = ["1", "true"].includes(options.get("upsert"));
+      upsert.checked = data.can_upsert && requested;
+      if (requested && !data.can_upsert) warnings.add("Upsert is unavailable for this table.");
       const hint = find(".ifu-hint");
       if (table === null) {
         hint.textContent = "Rename columns, check their types or skip them.";
         if (data.format === "json" && data.limited)
           hint.textContent += " New keys found later will add columns.";
       } else {
-        upsert.onchange = () => {
+        const updateHint = () => {
           hint.textContent = upsert.checked
             ? "Map every primary key column. Datasette will update matching rows and insert new ones."
             : "Map each column or skip it. If a primary key already exists, no rows will be imported.";
         };
-        upsert.onchange();
+        upsert.onchange = () => {
+          if (upsert.checked) options.set("upsert", "1");
+          else options.delete("upsert");
+          updateHint();
+        };
+        updateHint();
       }
-      readColumns = previewTable(find("table"), find(".ifu-pk"), data);
+      readColumns = previewTable(find("table"), find(".ifu-pk"), data, options, warnings);
       showPreview(true);
+      if (warnings.size) showError([...warnings].join(" ") + " Review the import settings.");
     }
 
     async function poll(statusUrl, retries = 0) {
@@ -392,16 +498,36 @@
     back.onclick = () => showPreview(false);
     close.onclick = () => modal.requestClose();
     document.body.append(modal);
+    bindLink(find("form"), options, controller.signal);
     dialog.addEventListener("close", () => {
       controller.abort();
       clearTimeout(timer);
       modal.remove();
+      if (activeModal !== modal) return;
+      activeModal = null;
+      if (route.test(location.hash)) {
+        history.replaceState(history.state, "", location.pathname + location.search);
+      }
     });
     modal.show({ returnFocusTo: button, initialFocus: url });
+    // Show the source host even if the URL is wider than the field.
+    if (url.value) url.setSelectionRange(0, 0);
+    return modal;
   }
 
-  document.addEventListener("click", (event) => {
-    const button = event.target.closest("button[data-import-from-url]");
-    if (button) openImport(button);
+  document.addEventListener("DOMContentLoaded", () => {
+    const button = document.querySelector(".actions-menu-links button[data-import-from-url]");
+    if (!button || !window.DatasetteModal) return;
+    button.setAttribute("aria-haspopup", "dialog");
+    button.addEventListener("click", () => {
+      location.hash = "import-from-url";
+    });
+    function render() {
+      const match = route.exec(location.hash);
+      activeModal?.close({ restoreFocus: false });
+      activeModal = match ? openImport(button, match[1]) : null;
+    }
+    window.addEventListener("hashchange", render);
+    render();
   });
 })();

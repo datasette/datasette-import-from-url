@@ -1,17 +1,22 @@
-"""Optional browser integration test. Run with uv run --with playwright pytest tests/test_browser.py."""
+"""Optional browser integration tests. Run with uv run --with playwright pytest tests/test_browser.py."""
 
 from contextlib import asynccontextmanager
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
+import pytest_asyncio
 from datasette.app import Datasette
 
 from datasette_import_from_url import source
 
 playwright = pytest.importorskip("playwright.async_api")
+pytestmark = pytest.mark.asyncio
+expect = playwright.expect
+DATABASE = "http://localhost/prefix/data"
 
 
-@pytest.mark.asyncio
-async def test_create_then_upsert(tmp_path, monkeypatch):
+@pytest_asyncio.fixture
+async def browser_app(tmp_path, monkeypatch):
     path = tmp_path / "data.db"
     path.touch()
     ds = Datasette([str(path)], settings={"base_url": "/prefix/"})
@@ -23,8 +28,12 @@ async def test_create_then_upsert(tmp_path, monkeypatch):
         fetches.append((url, headers, preview))
 
         async def chunks():
-            if url.endswith(".json"):
+            if url.endswith("arrays.json"):
+                yield b'{"longest":[{"n":1},{"n":2}],"places":[{"city":"Rome"}]}'
+            elif url.endswith(".json"):
                 yield b'{"item":{"ID":42,"id_":7}}'
+            elif url.startswith("https://example.org/initial.csv"):
+                yield b"id,label,unused,notes\n1,Paris,x,y\n"
             elif url.endswith("places.csv"):
                 yield b"id,label,unused\n1,Paris,x\n"
             else:
@@ -58,74 +67,238 @@ async def test_create_then_upsert(tmp_path, monkeypatch):
             page = await browser.new_page()
             page.set_default_timeout(5000)
             await page.route("**/*", dispatch)
-            await page.goto("http://localhost/prefix/data")
             dialog = page.get_by_role("dialog", name="Import from URL")
-
-            async def preview(url):
-                await page.locator(".page-action-menu summary").click()
-                await page.get_by_role("menuitem", name="Import from URL").click()
-                await dialog.get_by_label("URL", exact=True).fill(url)
-                await dialog.locator("summary").click()
-                await dialog.get_by_label("Custom HTTP headers").fill(
-                    "Authorization: Bearer sample"
-                )
-                await dialog.get_by_role("button", name="Preview rows").click()
-
-            first = "https://example.org/places.csv"
-            second = "https://example.org/updates.csv"
-            await preview(first)
-            await dialog.get_by_role("cell", name="Paris").wait_for()
-            key = dialog.get_by_role("combobox", name="Primary key")
-            chosen = key.locator("option:checked")
-            assert await chosen.inner_text() == "Add id_ (integer primary key)"
-            await dialog.get_by_label("Name for unused").fill("ID_")
-            assert await chosen.inner_text() == "Add id__ (integer primary key)"
-            await dialog.get_by_label("Type for unused").select_option(
-                label="Skip column"
-            )
-            assert await chosen.inner_text() == "Add id_ (integer primary key)"
-            await key.select_option(label="id")
-            await dialog.get_by_label("Name for id").fill("place_id")
-            assert await chosen.inner_text() == "place_id"
-            assert (
-                await key.locator("option").first.inner_text()
-                == "Add id (integer primary key)"
-            )
-            await dialog.get_by_role("button", name="Start import").click()
-            await dialog.get_by_role("link", name="View table").click()
-            await page.wait_for_url("**/prefix/data/places")
-            await page.get_by_text("Paris", exact=True).first.wait_for()
-
-            await preview(second)
-            await dialog.get_by_label("Destination for key").select_option("place_id")
-            upsert = dialog.get_by_role("checkbox", name="Update rows")
-            assert not await upsert.is_checked()
-            await upsert.check()
-            await dialog.get_by_role("button", name="Start import").click()
-            await dialog.get_by_role("link", name="View table").wait_for()
-
-            # Keyed JSON suggests _key, but the user can opt into a generated ID.
-            third = "https://example.org/keyed.json"
-            await page.goto("http://localhost/prefix/data")
-            await preview(third)
-            assert await chosen.inner_text() == "_key"
-            await key.select_option(label="Add id__ (integer primary key)")
-            await dialog.get_by_role("button", name="Start import").click()
-            await dialog.get_by_role("link", name="View table").wait_for()
-            assert await ds.get_database("data").primary_keys("keyed") == ["id__"]
+            yield page, dialog, ds.get_database("data"), fetches
             await browser.close()
-
-        assert fetches == [
-            (url, {"Authorization": "Bearer sample"}, preview)
-            for url in (first, second, third)
-            for preview in (True, False)
-        ]
-        result = await ds.get_database("data").execute(
-            "select * from places order by place_id"
-        )
-        assert [dict(row) for row in result] == [
-            {"place_id": 1, "label": "Lyon"},
-            {"place_id": 2, "label": "Nice"},
-        ]
     finally:
         await ds.invoke_shutdown()
+
+
+async def test_create_then_upsert(browser_app):
+    page, dialog, db, fetches = browser_app
+    await page.goto(DATABASE)
+
+    async def preview(url):
+        await page.locator(".page-action-menu summary").click()
+        await page.get_by_role("menuitem", name="Import from URL").click()
+        await dialog.get_by_label("URL", exact=True).fill(url)
+        await dialog.locator("summary").click()
+        await dialog.get_by_label("Custom HTTP headers").fill(
+            "Authorization: Bearer sample"
+        )
+        await dialog.get_by_role("button", name="Preview rows").click()
+
+    first = "https://example.org/places.csv"
+    second = "https://example.org/updates.csv"
+    await preview(first)
+    await dialog.get_by_role("cell", name="Paris").wait_for()
+    key = dialog.get_by_role("combobox", name="Primary key")
+    chosen = key.locator("option:checked")
+    assert await chosen.inner_text() == "Add id_ (integer primary key)"
+    await dialog.get_by_label("Name for unused").fill("ID_")
+    assert await chosen.inner_text() == "Add id__ (integer primary key)"
+    await dialog.get_by_label("Type for unused").select_option(label="Skip column")
+    assert await chosen.inner_text() == "Add id_ (integer primary key)"
+    await key.select_option(label="id")
+    await dialog.get_by_label("Name for id").fill("place_id")
+    assert await chosen.inner_text() == "place_id"
+    assert (
+        await key.locator("option").first.inner_text() == "Add id (integer primary key)"
+    )
+    await dialog.get_by_role("button", name="Start import").click()
+    await dialog.get_by_role("link", name="View table").click()
+    await page.wait_for_url("**/prefix/data/places")
+    await page.get_by_text("Paris", exact=True).first.wait_for()
+
+    await preview(second)
+    await dialog.get_by_label("Destination for key").select_option("place_id")
+    upsert = dialog.get_by_role("checkbox", name="Update rows")
+    assert not await upsert.is_checked()
+    await upsert.check()
+    await dialog.get_by_role("button", name="Start import").click()
+    await dialog.get_by_role("link", name="View table").wait_for()
+
+    # Keyed JSON suggests _key, but the user can opt into a generated ID.
+    third = "https://example.org/keyed.json"
+    await page.goto(DATABASE)
+    await preview(third)
+    assert await chosen.inner_text() == "_key"
+    await key.select_option(label="Add id__ (integer primary key)")
+    await dialog.get_by_role("button", name="Start import").click()
+    await dialog.get_by_role("link", name="View table").wait_for()
+    assert await db.primary_keys("keyed") == ["id__"]
+
+    assert fetches == [
+        (url, {"Authorization": "Bearer sample"}, preview)
+        for url in (first, second, third)
+        for preview in (True, False)
+    ]
+    result = await db.execute("select * from places order by place_id")
+    assert [dict(row) for row in result] == [
+        {"place_id": 1, "label": "Lyon"},
+        {"place_id": 2, "label": "Nice"},
+    ]
+
+
+async def test_link_create_then_upsert(browser_app):
+    page, dialog, db, fetches = browser_app
+    url = "https://example.org/initial.csv?city=New+York&code=A%2BB"
+    await page.goto(
+        DATABASE
+        + "#import-from-url?"
+        + urlencode({"url": url})
+        + "&format=csv&table_name=places&pk=id&name.id=place_id&type.id=text"
+        + "&skip=unused&skip=notes&headers=Authorization%3A+sample&token=ignored"
+    )
+    await expect(dialog.get_by_label("URL", exact=True)).to_have_value(url)
+    await expect(dialog.get_by_label("Format")).to_have_value("csv")
+    await expect(dialog.get_by_label("Custom HTTP headers")).to_have_value("")
+    assert "headers=" not in page.url and "token=" not in page.url
+    assert not fetches
+    preview = dialog.get_by_role("button", name="Preview rows")
+    start = dialog.get_by_role("button", name="Start import")
+    view = dialog.get_by_role("link", name="View table")
+    await preview.click()
+    await expect(dialog.get_by_label("Table name")).to_have_value("places")
+    await expect(dialog.get_by_label("Name for id")).to_have_value("place_id")
+    await expect(dialog.get_by_label("Type for id")).to_have_value("text")
+    await expect(dialog.locator(".ifu-pk option:checked")).to_have_text("place_id")
+    for column in ("unused", "notes"):
+        await expect(dialog.get_by_label(f"Type for {column}")).to_have_value("")
+    assert fetches == [(url, {}, True)]
+
+    # Linked settings are editable. The import uses the reviewed table name.
+    await dialog.get_by_label("Table name").fill("cities")
+    await start.click()
+    await view.wait_for()
+    assert await db.primary_keys("cities") == ["place_id"]
+    assert dict((await db.execute("select * from cities")).first()) == {
+        "place_id": "1",
+        "label": "Paris",
+    }
+
+    updates = "https://example.org/updates.csv"
+    await page.goto(
+        f"{DATABASE}/cities#import-from-url?url={updates}&name.key=place_id&upsert=1"
+    )
+    await preview.click()
+    await expect(dialog.get_by_label("Destination for key")).to_have_value("place_id")
+    await expect(dialog.get_by_role("checkbox", name="Update rows")).to_be_checked()
+    await start.click()
+    await view.wait_for()
+    result = await db.execute("select * from cities order by place_id")
+    assert [tuple(row) for row in result] == [("1", "Lyon"), ("2", "Nice")]
+
+
+async def test_link_json_and_navigation(browser_app):
+    page, dialog, _, fetches = browser_app
+    base = DATABASE + "?_size=10"
+    await page.goto(base + "#import-from-url")
+    await expect(dialog).to_be_visible()
+    url = "https://example.org/arrays.json"
+    await page.goto(
+        f"{base}#import-from-url?url={url}&format=json&json_key=places&pk=city"
+    )
+    await expect(dialog.get_by_label("JSON array key")).to_have_value("places")
+    await expect(dialog.get_by_label("Format")).to_have_value("json")
+    assert not fetches
+    for attempt in range(2):
+        if attempt:
+            await dialog.get_by_role("button", name="Back").click()
+        await dialog.get_by_role("button", name="Preview rows").click()
+        await expect(dialog.get_by_role("cell", name="Rome")).to_be_visible()
+        await expect(dialog.locator(".ifu-pk option:checked")).to_have_text("city")
+    await page.keyboard.press("Escape")
+    await expect(dialog).not_to_be_visible()
+    await expect(page).to_have_url(base)
+    assert fetches == [(url, {}, True)] * 2
+
+
+async def test_share_edited_preview(browser_app):
+    page, dialog, _, fetches = browser_app
+    base = DATABASE + "?_size=10"
+    await page.goto(base)
+    await page.locator(".page-action-menu summary").click()
+    await page.get_by_role("menuitem", name="Import from URL").click()
+    await expect(page).to_have_url(base + "#import-from-url")
+    source = "https://example.org/initial.csv?x=one&y=two+three"
+    await dialog.get_by_label("URL", exact=True).fill(source)
+    await dialog.locator("summary").click()
+    await dialog.get_by_label("Custom HTTP headers").fill(
+        "Authorization: Bearer private"
+    )
+    await dialog.get_by_label("Format").select_option("csv")
+    await expect(page).to_have_url(base + "#import-from-url?format=csv")
+    await dialog.get_by_label("Include the source URL").check()
+    await dialog.get_by_role("button", name="Preview rows").click()
+    await dialog.get_by_label("Table name").fill("new places")
+    await dialog.get_by_role("combobox", name="Primary key").select_option(label="id")
+    await dialog.get_by_label("Name for id").fill("City & ID")
+    await dialog.get_by_label("Type for id").select_option("text")
+    for column in ("unused", "notes"):
+        await dialog.get_by_label(f"Type for {column}").select_option("")
+    await dialog.get_by_label("Type for notes").select_option("text")
+    shared = page.url
+    assert parse_qs(urlsplit(shared).fragment.split("?", 1)[1]) == {
+        "url": [source],
+        "format": ["csv"],
+        "table_name": ["new places"],
+        "pk": ["id"],
+        "name.id": ["City & ID"],
+        "type.id": ["text"],
+        "skip": ["unused"],
+        "type.notes": ["text"],
+    }
+    await page.go_back()
+    await expect(page).to_have_url(base)
+    await expect(dialog).not_to_be_visible()
+    await page.go_forward()
+    await expect(page).to_have_url(shared)
+    await expect(dialog.get_by_label("Custom HTTP headers")).to_have_value("")
+    assert fetches == [(source, {"Authorization": "Bearer private"}, True)]
+    await dialog.get_by_role("button", name="Preview rows").click()
+    await expect(dialog.get_by_label("Table name")).to_have_value("new places")
+    await expect(dialog.locator(".ifu-pk option:checked")).to_have_text("City & ID")
+    await expect(dialog.get_by_label("Type for unused")).to_have_value("")
+    assert fetches[-1] == (source, {}, True)
+
+
+async def test_link_with_unavailable_options(browser_app):
+    page, dialog, db, fetches = browser_app
+    await db.execute_write("create table towns (label text)")
+    await page.goto(
+        DATABASE + "/towns#import-from-url?url=https://example.org/updates.csv"
+        "&name.key=missing&upsert=1&table_name=elsewhere"
+    )
+    await dialog.get_by_role("button", name="Preview rows").click()
+    await expect(dialog.get_by_role("alert")).to_contain_text("No destination")
+    await expect(dialog.get_by_role("alert")).to_contain_text("Upsert is unavailable")
+    await expect(dialog.get_by_label("Destination for key")).to_have_value("")
+    await expect(dialog.get_by_label("Update rows")).not_to_be_checked()
+    await expect(dialog.get_by_label("Table name")).not_to_be_visible()
+    assert "elsewhere" not in page.url
+    assert fetches == [("https://example.org/updates.csv", {}, True)]
+
+
+async def test_link_override_suggested_key_and_handle_missing_columns(browser_app):
+    page, dialog, _, _ = browser_app
+    link = DATABASE + "#import-from-url?url=https://example.org/keyed.json"
+    await page.goto(link + "&pk=&type.ID=invalid&skip=absent")
+    await dialog.get_by_role("button", name="Preview rows").click()
+    await expect(dialog.locator(".ifu-pk option:checked")).to_have_text(
+        "Add id__ (integer primary key)"
+    )
+    await expect(dialog.get_by_role("alert")).to_contain_text(
+        "No source column “absent”"
+    )
+    await expect(dialog.get_by_role("alert")).to_contain_text("Unknown type for “ID”")
+    await expect(dialog.get_by_label("Type for ID", exact=True)).to_have_value(
+        "integer"
+    )
+    await page.goto(link + "&pk=_key&skip=_key")
+    await dialog.get_by_role("button", name="Preview rows").click()
+    await expect(dialog.get_by_role("alert")).to_contain_text("Cannot use “_key”")
+    await expect(dialog.locator(".ifu-pk")).to_have_value("")
+    await page.goto(DATABASE + "#other")
+    await expect(dialog).not_to_be_visible()
+    await expect(page).to_have_url(DATABASE + "#other")

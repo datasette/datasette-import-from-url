@@ -38,6 +38,19 @@ The plugin records imports in the `import_from_url_history` table in Datasette's
 
 For example, try [Movie Scene Map’s filming locations](https://moviescenemap.com/data/filming-locations.geojson). The plugin detects the `features` array and imports one row per feature, with `geometry` and `properties` stored as JSON text.
 
+## Linking to an import
+
+Add `#import-from-url` to a database or table URL to open the dialog. The link can prefill both steps. Nothing is fetched until you click **Preview rows**.
+
+```text
+/data#import-from-url?url=https://moviescenemap.com/data/productions.csv&format=csv&table_name=films&pk=qid&name.name=title&type.year=integer&skip=source_work
+/data/films#import-from-url?url=https://moviescenemap.com/data/productions.csv&name.name=title&upsert=1
+```
+
+Use the original source column names for `pk`, `name.COLUMN`, `type.COLUMN` (`text`, `integer` or `float`) and `skip`. Repeat `skip` to omit several columns. On a table page, `name.COLUMN` maps to an existing column. For JSON, use `format=json&json_key=features` to select an array.
+
+To share your settings, check **Include the source URL in the address bar** and copy the page URL after editing the preview. Custom headers stay private. Avoid sharing signed URLs. If you generate links in code, use `URLSearchParams` to encode the values.
+
 ## Permissions and security
 
 Only grant `import-from-url` to trusted users. Even a preview makes a request from your server. The root user has access by default. Imports require `insert-row`, plus `create-table` for new tables or `view-table` for existing ones. Upserts also require `update-row`.
