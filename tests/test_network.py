@@ -78,9 +78,7 @@ def test_header_validation(headers):
         network.source_url("https://example.org/", headers)
 
 
-def test_credential_rules_and_github():
-    with pytest.raises(ImportProblem, match="HTTPS"):
-        network.source_url("http://example.org/", {"Authorization": "Bearer foo"})
+def test_github_url_rewriting_without_headers():
     url = "https://github.com/example/project/blob/main/a.tsv"
     assert (
         str(network.source_url(url, {}))
@@ -132,7 +130,8 @@ def transport(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_redirects_and_credentials(transport):
+@pytest.mark.parametrize("scheme", ["http", "https"])
+async def test_redirects_and_credentials(transport, scheme):
     calls, responses, closed = transport
     responses.extend(
         [
@@ -144,7 +143,7 @@ async def test_redirects_and_credentials(transport):
         ]
     )
     async with network.open_source(
-        "https://example.org/data",
+        f"{scheme}://example.org/data",
         {"Authorization": "Bearer foo", "X-Token": "key"},
         preview=False,
         info={},

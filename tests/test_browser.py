@@ -111,7 +111,7 @@ async def test_create_then_upsert(browser_app):
         await dialog.get_by_role("button", name="Preview rows").click()
 
     first = "https://example.org/places.csv"
-    second = "https://example.org/updates.csv"
+    second = "http://example.org/updates.csv"
     await preview(first)
     await dialog.get_by_role("cell", name="Paris").wait_for()
     await expect(dialog.locator(".ifu-summary")).to_have_text(

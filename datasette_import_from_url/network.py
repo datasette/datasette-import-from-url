@@ -130,8 +130,6 @@ def checked_url(value, base=None):
 def source_url(raw_url, headers):
     url = checked_url(raw_url)
     if headers:
-        if url.scheme != "https":
-            raise ImportProblem("Custom headers require HTTPS.")
         if sum(len(k) + len(v) for k, v in headers.items()) > 16384:
             raise ImportProblem("Custom headers are too large.")
         names = set()

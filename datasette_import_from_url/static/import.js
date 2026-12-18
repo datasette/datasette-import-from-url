@@ -43,12 +43,9 @@
     update();
   }
 
-  function readHeaders(text, url) {
+  function readHeaders(text) {
     const headers = Object.create(null);
     const names = new Set();
-    if (text.trim() && new URL(url).protocol !== "https:") {
-      throw new Error("Use an HTTPS URL to send custom headers.");
-    }
     for (const line of text.split("\n")) {
       if (!line.trim()) continue;
       const colon = line.indexOf(":");
@@ -351,7 +348,7 @@
             </div>
             <details>
               <summary>Custom HTTP headers</summary>
-              <p id="ifu-headers-help">Enter one header per line. Use an HTTPS source URL.</p>
+              <p id="ifu-headers-help">Enter one header per line.</p>
               <textarea rows="3" aria-label="Custom HTTP headers" aria-describedby="ifu-headers-help" placeholder="Authorization: Bearer …" autocomplete="off" spellcheck="false" autocapitalize="none"></textarea>
             </details>
           </fieldset>
@@ -681,7 +678,7 @@
             database,
             table,
             url: url.value,
-            headers: readHeaders(find(".ifu-source textarea").value, url.value),
+            headers: readHeaders(find(".ifu-source textarea").value),
             format: format.value,
             json_key: key.parentElement.hidden ? null : key.value || null,
           };
