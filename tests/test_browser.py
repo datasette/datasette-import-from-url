@@ -1,5 +1,6 @@
 """Optional browser integration tests. Run with uv run --with playwright pytest tests/test_browser.py."""
 
+import asyncio
 from contextlib import asynccontextmanager
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -7,7 +8,7 @@ import pytest
 import pytest_asyncio
 from datasette.app import Datasette
 
-from datasette_import_from_url import source
+from datasette_import_from_url import source, writer
 
 playwright = pytest.importorskip("playwright.async_api")
 pytestmark = pytest.mark.asyncio
@@ -50,6 +51,11 @@ async def browser_app(tmp_path, monkeypatch):
                 yield b"id,label,unused,notes\n1,Paris,x,y\n"
             elif url.endswith("places.csv"):
                 yield b"id,label,unused\n1,Paris,x\n"
+            elif url.endswith("stream.csv"):
+                yield b"city\n" + b"Paris\n" * (writer.BATCH_ROWS + 1)
+                if not preview:
+                    # Hold the download open until the user cancels it.
+                    await asyncio.Event().wait()
             else:
                 yield b"key,label\n1,Lyon\n2,Nice\n"
 
@@ -80,7 +86,7 @@ async def browser_app(tmp_path, monkeypatch):
             browser = await p.chromium.launch()
             page = await browser.new_page()
             page.set_default_timeout(5000)
-            await page.route("**/*", dispatch)
+            await page.context.route("**/*", dispatch)
             dialog = page.get_by_role("dialog", name="Import from URL")
             yield page, dialog, ds.get_database("data"), fetches
             await browser.close()
@@ -156,6 +162,28 @@ async def test_create_then_upsert(browser_app):
         {"place_id": 1, "label": "Lyon"},
         {"place_id": 2, "label": "Nice"},
     ]
+
+
+async def test_view_rows_and_cancel_import(browser_app):
+    page, dialog, db, _ = browser_app
+    await page.goto(DATABASE + "#import-from-url?url=https://example.org/stream.csv")
+    await dialog.get_by_role("button", name="Preview rows").click()
+    await dialog.get_by_role("button", name="Start import").click()
+    rows = dialog.get_by_role("link", name="View rows so far")
+    await expect(rows).to_have_attribute("target", "_blank")
+    async with page.expect_popup() as popup:
+        await rows.click()
+    table = await popup.value
+    await table.get_by_text("Paris", exact=True).first.wait_for(timeout=5000)
+    assert table.url.startswith(DATABASE + "/_import_")
+    assert not await db.table_exists("stream")
+    await table.close()
+
+    await expect(dialog.get_by_role("button", name="Close")).to_be_visible()
+    await dialog.get_by_role("button", name="Cancel import").click()
+    await expect(dialog.get_by_role("status")).to_have_text("Import cancelled.")
+    await expect(rows).not_to_be_visible()
+    assert not await db.table_names()
 
 
 async def test_link_create_then_upsert(browser_app):

@@ -374,15 +374,17 @@
         <div class="ifu-job" hidden>
           <strong role="status"></strong>
           <progress aria-label="Import progress"></progress>
+          <a class="ifu-staging" hidden target="_blank" rel="noopener noreferrer">View rows so far</a>
           <p>You can close this dialog. The import will continue in the background.</p>
         </div>
         <p class="ifu-error" hidden role="alert" tabindex="-1"></p>
       </div>
       <div class="modal-footer">
         <button class="modal-btn modal-btn-ghost ifu-back" hidden>Back</button>
+        <button class="modal-btn modal-btn-danger ifu-cancel" hidden>Cancel import</button>
         <button class="modal-btn modal-btn-ghost ifu-close">Cancel</button>
         <button class="modal-btn modal-btn-primary" type="submit" form="ifu-form">Preview rows</button>
-        <a class="modal-btn modal-btn-primary" hidden>View table</a>
+        <a class="modal-btn modal-btn-primary ifu-result" hidden>View table</a>
       </div>`;
 
     const find = (selector) => dialog.querySelector(selector);
@@ -396,6 +398,8 @@
     const submit = find("[type=submit]");
     const back = find(".ifu-back");
     const close = find(".ifu-close");
+    const cancel = find(".ifu-cancel");
+    const staging = find(".ifu-staging");
     const error = find(".ifu-error");
     const job = find(".ifu-job");
     const controller = new AbortController();
@@ -539,6 +543,13 @@
       refresh(expanded.values().next().value ?? null);
     }
 
+    function tableLink(link, path) {
+      const target = path && new URL(path, location.href);
+      link.hidden = !target || target.origin !== location.origin;
+      if (!link.hidden) link.href = target.href;
+      else link.removeAttribute("href");
+    }
+
     async function poll(statusUrl, retries = 0) {
       const status = find("[role=status]");
       try {
@@ -548,22 +559,20 @@
         const done = ["completed", "failed", "cancelled"].includes(data.status);
         status.textContent = {
           pending: "Waiting to start…",
-          running: `Read ${rows}…`,
-          writing: `Saving ${rows}…`,
+          running: count ? `Loaded ${rows} so far…` : "Downloading…",
+          writing: table === null ? "Publishing table…" : `Merging ${rows}…`,
+          cancelling: "Cancelling import…",
           completed: `Imported ${rows}.`,
           failed: "Import failed.",
           cancelled: "Import cancelled.",
         }[data.status];
+        cancel.hidden = !["pending", "running"].includes(data.status);
+        tableLink(staging, data.staging_url);
         if (done) {
+          error.hidden = true;
           find("progress").hidden = find(".ifu-job p").hidden = true;
           if (data.error) showError(data.error);
-          if (data.status === "completed" && data.table_url) {
-            const target = new URL(data.table_url, location.href);
-            if (target.origin === location.origin) {
-              find("a").href = target.href;
-              find("a").hidden = false;
-            }
-          }
+          if (data.status === "completed") tableLink(find(".ifu-result"), data.table_url);
           return;
         }
       } catch (e) {
@@ -617,6 +626,16 @@
           close.textContent = "Close";
           job.hidden = false;
           find("[role=status]").textContent = "Waiting to start…";
+          cancel.onclick = async () => {
+            cancel.disabled = true;
+            error.hidden = true;
+            try {
+              await request(data.status_url + "/cancel", controller.signal, {});
+            } catch (e) {
+              cancel.disabled = false;
+              if (!controller.signal.aborted && !cancel.hidden) showError(e.message);
+            }
+          };
           poll(data.status_url);
         }
       } catch (e) {

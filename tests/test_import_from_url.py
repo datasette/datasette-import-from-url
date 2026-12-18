@@ -5,12 +5,14 @@ from contextlib import asynccontextmanager
 import pytest
 import pytest_asyncio
 from datasette.app import Datasette
+from datasette.resources import TableResource
 
-from datasette_import_from_url import BASE, source
+from datasette_import_from_url import BASE, source, writer
 
 pytestmark = pytest.mark.asyncio
 ROOT = {"id": "root"}
 EDITOR = {"id": "editor"}
+APPENDER = {"id": "appender"}
 REQUEST = {
     "database": "data",
     "url": "https://example.org/sensitive/path/cities.v1.csv?signature=abc",
@@ -29,10 +31,21 @@ async def ds(tmp_path):
             "databases": {
                 "data": {
                     "permissions": {
-                        "import-from-url": {"id": ["root", "editor", "fetch-only"]},
+                        "import-from-url": {
+                            "id": ["root", "editor", "fetch-only", "appender"]
+                        },
                         "create-table": {"id": ["root", "editor", "write-only"]},
                         "insert-row": {"id": ["root", "editor", "write-only"]},
-                    }
+                    },
+                    "tables": {
+                        "cities": {
+                            "permissions": {
+                                "insert-row": {
+                                    "id": ["root", "editor", "write-only", "appender"]
+                                }
+                            }
+                        }
+                    },
                 }
             }
         },
@@ -63,9 +76,16 @@ def download(monkeypatch):
             data = state["data"]
             size = state.get("size", len(data) or 1)
             for i in range(0, len(data), size):
+                if i and not preview and "resume" in state:
+                    state["paused"].set()
+                    await state["resume"].wait()
                 yield data[i : i + size]
 
-        yield chunks(), "text/plain"
+        try:
+            yield chunks(), "text/plain"
+        finally:
+            if not preview:
+                state["closed"] = True
 
     monkeypatch.setattr(source, "open_source", open_source)
     return state
@@ -461,6 +481,97 @@ async def test_unpack_late_invalid_object_rolls_back(ds, download):
     assert [tuple(row) for row in rows] == [(1, "Old")]
 
 
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_live_upsert_batches(ds, download, monkeypatch, cancel):
+    monkeypatch.setattr(writer, "BATCH_ROWS", 2)
+    first = b"id,name\n1,London\n2,Tokyo\n"
+    download.update(
+        data=first + b"3,Rome\n",
+        size=len(first),
+        paused=asyncio.Event(),
+        resume=asyncio.Event(),
+    )
+    body = dict(REQUEST, table="cities")
+    data = confirmation(await preview(ds, body), body)
+    url = await start(ds, dict(data, upsert=True))
+    await asyncio.wait_for(download["paused"].wait(), timeout=5)
+    status = (await ds.client.get(url, actor=ROOT)).json()
+    assert status["status"] == "running" and status["row_count"] == 2
+    staging = status["staging_url"]
+    assert staging.startswith("/data/_import_")
+    db = ds.get_database("data")
+    name = staging.split("/")[-1]
+    assert name in await db.hidden_table_names()
+    rows = await ds.client.get(staging + ".json?_shape=array", actor=ROOT)
+    assert [row["name"] for row in rows.json()] == ["London", "Tokyo"]
+    assert (await ds.client.get(staging + ".json", actor=EDITOR)).status_code == 403
+
+    # The target still contains its original data and accepts concurrent writes.
+    async def cities():
+        rows = await db.execute("select id, name from cities order by id")
+        return [tuple(row) for row in rows]
+
+    assert await cities() == [(1, "Old")]
+    async with asyncio.timeout(3):
+        await db.execute_write("insert into cities values (4, 'Other writer')")
+
+    async def request_cancel(actor):
+        return (await ds.client.post(url + "/cancel", actor=actor, json={})).status_code
+
+    assert await request_cancel(EDITOR) == 404
+    if cancel:
+        assert await request_cancel(ROOT) == 202
+        assert (await finish(ds, url))["status"] == "cancelled"
+        assert await cities() == [(1, "Old"), (4, "Other writer")]
+    else:
+        download["resume"].set()
+        assert (await finish(ds, url))["status"] == "completed"
+        assert await request_cancel(ROOT) == 409
+        assert await cities() == [
+            (1, "London"),
+            (2, "Tokyo"),
+            (3, "Rome"),
+            (4, "Other writer"),
+        ]
+    assert download["closed"]
+    assert not await db.table_exists(name)
+
+
+async def test_append_without_create_permission(ds, download, monkeypatch):
+    response = await ds.client.post(BASE + "/preview", json=REQUEST, actor=APPENDER)
+    assert response.status_code == 403
+    monkeypatch.setattr(writer, "BATCH_ROWS", 1)
+    first = b"id,name\n2,Paris\n"
+    download.update(
+        data=first + b"3,Lagos\n",
+        size=len(first),
+        paused=asyncio.Event(),
+        resume=asyncio.Event(),
+    )
+    body = dict(REQUEST, table="cities")
+    data = confirmation(await preview(ds, body, APPENDER), body)
+    url = await start(ds, data, APPENDER)
+    await asyncio.wait_for(download["paused"].wait(), timeout=3)
+    status = (await ds.client.get(url, actor=APPENDER)).json()
+    staging = status["staging_url"]
+    assert (await ds.client.get(staging, actor=APPENDER)).status_code == 200
+    for actor in (EDITOR, ROOT, None):
+        assert (await ds.client.get(staging, actor=actor)).status_code == 403
+    stage = TableResource("data", staging.split("/")[-1])
+    for actor in (APPENDER, ROOT):
+        assert not await ds.allowed(action="insert-row", resource=stage, actor=actor)
+        assert not await ds.allowed(action="drop-table", resource=stage, actor=actor)
+    assert (await ds.client.get(url + "/cancel", actor=APPENDER)).status_code == 405
+    assert (
+        await ds.client.post(url + "/cancel", actor=APPENDER, data={"x": "y"})
+    ).status_code == 415
+    download["resume"].set()
+    assert (await finish(ds, url, APPENDER))["status"] == "completed"
+    db = ds.get_database("data")
+    assert await db.table_names() == ["cities"]
+    assert (await db.execute("select count(*) from cities")).single_value() == 3
+
+
 async def test_cancel_during_download(ds, download, monkeypatch):
     download["wait"] = asyncio.Event()
     registered = []
@@ -478,6 +589,42 @@ async def test_cancel_during_download(ds, download, monkeypatch):
     registered[0].cancel()
     assert (await finish(ds, url))["status"] == "cancelled"
     assert not await ds.get_database("data").table_exists("cities_1")
+
+
+async def test_cancel_before_background_task_starts(ds, download, monkeypatch):
+    queued = []
+    monkeypatch.setattr(ds, "add_background_task", lambda fn, name: queued.append(fn))
+    url = await start(ds, confirmation(await preview(ds)))
+    assert (
+        await ds.client.post(url + "/cancel", json={}, actor=ROOT)
+    ).status_code == 202
+    with pytest.raises(asyncio.CancelledError):
+        await queued[0](ds)
+    assert (await finish(ds, url))["status"] == "cancelled"
+    assert len(download["requests"]) == 1  # Preview only.
+
+
+async def test_cancel_too_late_to_stop_publication(ds, download, monkeypatch):
+    publishing = asyncio.Event()
+    proceed = asyncio.Event()
+    publish = writer._publish
+
+    async def pause(*args):
+        publishing.set()
+        await proceed.wait()
+        return await publish(*args)
+
+    monkeypatch.setattr(writer, "_publish", pause)
+    url = await start(ds, confirmation(await preview(ds)))
+    await asyncio.wait_for(publishing.wait(), timeout=3)
+    try:
+        assert (await ds.client.get(url, actor=ROOT)).json()["status"] == "writing"
+        assert (
+            await ds.client.post(url + "/cancel", json={}, actor=ROOT)
+        ).status_code == 409
+    finally:
+        proceed.set()
+    assert (await finish(ds, url))["status"] == "completed"
 
 
 async def test_failed_download_does_not_publish(ds, download):

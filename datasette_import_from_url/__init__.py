@@ -1,10 +1,10 @@
 from datasette import PayloadTooLarge, Response, hookimpl
-from datasette.permissions import Action
+from datasette.permissions import Action, PermissionSQL
 from datasette.resources import DatabaseResource, TableResource
 from pydantic import ValidationError
 
 from .errors import ImportProblem
-from .jobs import actor_id, enqueue, setup_history
+from .jobs import actor_id, cancel_job, enqueue, setup_history
 from .network import source_url
 from .permissions import Denied, authorized, make_plan, target_columns
 from .source import Confirmation, Source, sample, verify
@@ -38,11 +38,32 @@ def startup(datasette):
 
 
 @hookimpl
+def permission_resources_sql(datasette, action):
+    # Underscores hide tables from the default listing. Enforce access for
+    # direct links too, even on a site with public tables or default-deny.
+    if not hasattr(datasette, "_import_from_url_tasks"):
+        return None
+    if datasette.actions[action].resource_class is not TableResource:
+        return None
+    return PermissionSQL(
+        sql="""
+        select database_name as parent, staging_table as child,
+            case when :action = 'view-table' and actor_id = cast(:actor_id as text)
+                 then 1 else 0 end as allow,
+            'Only the importer can inspect a working table' as reason
+        from import_from_url_history
+        where finished_at is null and staging_table is not null
+    """
+    )
+
+
+@hookimpl
 def register_routes():
     return [
         (BASE + "/preview$", preview_view),
         (BASE + "/start$", start_view),
         (BASE + "/jobs/(?P<job_id>[0-9a-f]{32})$", status_view),
+        (BASE + "/jobs/(?P<job_id>[0-9a-f]{32})/cancel$", cancel_view),
     ]
 
 
@@ -179,9 +200,7 @@ async def start_view(ds, actor, source):
     return respond({"status_url": ds.urls.path(f"{BASE}/jobs/{job_id}")}, 202)
 
 
-async def status_view(datasette, request):
-    if request.method != "GET":
-        return respond({"error": "GET required."}, 405)
+async def owned_job(datasette, request):
     row = (
         await datasette.get_internal_database().execute(
             "select * from import_from_url_history where id = ?",
@@ -197,6 +216,31 @@ async def status_view(datasette, request):
             resource=DatabaseResource(row["database_name"]),
         )
     ):
+        return None
+    return row
+
+
+async def cancel_view(datasette, request):
+    if request.method != "POST":
+        return respond({"error": "POST required."}, 405)
+    if (
+        request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        != "application/json"
+    ):
+        return respond({"error": "Expected application/json."}, 415)
+    row = await owned_job(datasette, request)
+    if row is None:
+        return respond({"error": "Import not found."}, 404)
+    if not await cancel_job(datasette, row["id"]):
+        return respond({"error": "This import can no longer be cancelled."}, 409)
+    return respond({"status": "cancelling"}, 202)
+
+
+async def status_view(datasette, request):
+    if request.method != "GET":
+        return respond({"error": "GET required."}, 405)
+    row = await owned_job(datasette, request)
+    if row is None:
         return respond({"error": "Import not found."}, 404)
     table_url = None
     if row["status"] == "completed" and await datasette.allowed(
@@ -205,11 +249,23 @@ async def status_view(datasette, request):
         resource=TableResource(row["database_name"], row["table_name"]),
     ):
         table_url = datasette.urls.table(row["database_name"], row["table_name"])
-    return respond(
-        {
-            "status": row["status"],
-            "row_count": row["row_count"],
-            "error": row["error"],
-            "table_url": table_url,
-        }
-    )
+    data = {
+        "status": row["status"],
+        "row_count": row["row_count"],
+        "error": row["error"],
+        "table_url": table_url,
+    }
+    if (
+        row["status"] == "running"
+        and row["row_count"]
+        and row["staging_table"]
+        and await datasette.allowed(
+            action="view-table",
+            actor=request.actor,
+            resource=TableResource(row["database_name"], row["staging_table"]),
+        )
+    ):
+        data["staging_url"] = datasette.urls.table(
+            row["database_name"], row["staging_table"]
+        )
+    return respond(data)

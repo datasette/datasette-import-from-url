@@ -26,7 +26,9 @@ datasette serve --create data.db --internal internal.db --root
 1. Open a database page to create a table or a table page to add rows. Choose **Import from URL** from the actions menu.
 2. Paste a URL and click **Preview rows**. The preview stops after 20 rows or 1 MiB, whichever comes first. It shows the full file size when the server reports it. For authenticated HTTPS requests, expand **Custom HTTP headers** and enter one header per line.
 3. For a new table, rename or skip columns, check their types and choose a primary key or let the plugin add an integer ID. For an existing table, map the columns and optionally enable **upsert** to update rows with matching primary keys.
-4. Click **Start import**. You can close the dialog while the import runs in the background. If the import fails, the table is left unchanged.
+4. Click **Start import**. You can **View rows so far** in a new tab, **Cancel import** during the download, or close the dialog and let the import continue in the background.
+
+Datasette streams rows into a hidden staging table in the same database, committing every 1,000 rows or about 1 MiB. When the download finishes, it renames the table or merges the rows into an existing table in one transaction. Cancellation or failure drops the staging table and leaves the destination unchanged.
 
 The plugin records imports in the `import_from_url_history` table in Datasette's internal database. Use `--internal internal.db` to keep that history across restarts.
 
@@ -64,6 +66,8 @@ Prefilled links keep the supplied download URL until you change it. The dialog k
 ## Permissions and security
 
 Only grant `import-from-url` to trusted users. Even a preview makes a request from your server. The root user has access by default. Imports require `insert-row`, plus `create-table` for new tables or `view-table` for existing ones. Upserts also require `update-row`.
+
+The plugin manages staging tables without requiring `create-table`. Only the importing actor can browse their staging table through Datasette's table pages and API. Anyone with `execute-sql` can query the whole database, including staging tables.
 
 The plugin only accepts public HTTP and HTTPS URLs on their default ports. Anyone who can read the destination table can see the imported data, even if the source required authentication.
 

@@ -69,6 +69,9 @@ async def test_incremental_stage_and_late_keys(db, monkeypatch):
         yield {"n": 2, "code": "🐕", 'a"b': {"items": [1, 2]}, "price": 2}
         progress.assert_awaited_once_with(2)
         assert not await db.table_exists("items")
+        (stage,) = await db.table_names()
+        assert stage.startswith("_import_")
+        assert (await db.execute(f"select count(*) from {stage}")).single_value() == 2
         yield {"n": 3, 'a"b': [3], "price": 3.5}
 
     assert (
@@ -77,6 +80,7 @@ async def test_incremental_stage_and_late_keys(db, monkeypatch):
     assert progress.await_args_list == [call(2), call(3)]
     before_write.assert_awaited_once_with(3)
     assert [c.args[0].name for c in events.await_args_list] == [
+        "rename-table",
         "create-table",
         "insert-rows",
     ]
@@ -101,14 +105,48 @@ async def test_byte_limit_and_cancel(db, monkeypatch):
 
     with pytest.raises(asyncio.CancelledError):
         await run(db, plan(), rows(), progress=progress)
-    assert not await db.table_exists("items")
+    assert not await db.table_names()
+
+
+async def test_add_late_columns_between_batches(db, monkeypatch):
+    monkeypatch.setattr(writer, "BATCH_ROWS", 1)
+    config = plan(pk=None)
+    config["columns"].pop(0)
+    rows = stream(
+        {"code": "A"},
+        {"code": "B", "ID": 55, 'a"b': 1.5},
+        {"code": "C", "id_": "late"},
+    )
+    assert await run(db, config, rows) == 3
+    assert await db.primary_keys("items") == ["id__"]
+    assert [
+        tuple(r) for r in await db.execute("select * from items order by id__")
+    ] == [
+        (1, "A", None, None, None),
+        (2, "B", 55, 1.5, None),
+        (3, "C", None, None, "late"),
+    ]
+
+
+async def test_publish_name_taken_during_import(db, monkeypatch):
+    monkeypatch.setattr(writer, "BATCH_ROWS", 1)
+
+    async def rows():
+        yield {"n": 1}
+        await db.execute_write("create table items (original)")
+
+    with pytest.raises(ImportProblem):
+        await run(db, plan(), rows())
+    assert await db.table_names() == ["items"]
+    assert await db.table_columns("items") == ["original"]
 
 
 @pytest.mark.parametrize("bad_row", [{"n": 1}, {"n": None}, {"n": 2, "LABEL": 3}])
-async def test_create_rolls_back_on_failure(db, bad_row):
+async def test_create_rolls_back_on_failure(db, bad_row, monkeypatch):
+    monkeypatch.setattr(writer, "BATCH_ROWS", 1)
     with pytest.raises(ImportProblem):
         await run(db, plan(), stream({"n": 1}, bad_row))
-    assert not await db.table_exists("items")
+    assert not await db.table_names()
 
 
 async def test_append_rolls_back_even_when_table_replaces_by_default(db):
@@ -121,6 +159,17 @@ async def test_append_rolls_back_even_when_table_replaces_by_default(db):
     assert [tuple(r) for r in await db.execute("select * from items")] == [
         (2, "original")
     ]
+    assert await db.table_names() == ["items"]
+
+
+async def test_upsert_merges_in_input_order_with_rowid_column(db, monkeypatch):
+    monkeypatch.setattr(writer, "BATCH_ROWS", 1)
+    await db.execute_write("create table items (id integer primary key, rowid text)")
+    config = plan(True, upsert=True)
+    config["columns"][1]["name"] = "rowid"
+    await run(db, config, stream({"n": 1, "code": "Zulu"}, {"n": 1, "code": "Alpha"}))
+    assert (await db.execute("select rowid from items")).single_value() == "Alpha"
+    assert await db.table_names() == ["items"]
 
 
 async def test_existing_table_uses_column_validator(db, monkeypatch):
@@ -169,23 +218,36 @@ async def test_upsert_requires_matching_non_null_pk(db, key):
     assert not (await db.execute("select * from items")).rows
 
 
-async def test_cancelling_queued_write_keeps_staged_file_open(db, monkeypatch):
+@pytest.mark.parametrize("publishing", [False, True])
+async def test_cancel_queued_batch_or_final_rename(db, monkeypatch, publishing):
     started = asyncio.Event()
     ready = asyncio.Event()
+    final = asyncio.Event()
     real_write = db.execute_write_fn
 
+    async def before_write(count):
+        final.set()
+
     async def waiting_write(fn):
-        started.set()
-        await ready.wait()
+        if final.is_set() == publishing:
+            started.set()
+            await ready.wait()
         return await real_write(fn)
 
     monkeypatch.setattr(db, "execute_write_fn", waiting_write)
-    task = asyncio.create_task(run(db, plan(), stream({"n": 1})))
+    task = asyncio.create_task(
+        run(db, plan(), stream({"n": 1}), before_write=before_write)
+    )
     await asyncio.wait_for(started.wait(), timeout=2)
     task.cancel()
     ready.set()
-    assert await task == 1
-    assert (await db.execute("select id from items")).first()[0] == 1
+    if publishing:
+        assert await task == 1
+        assert (await db.execute("select id from items")).first()[0] == 1
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not await db.table_names()
 
 
 async def test_append_quoted_identifiers_untyped_column_and_default(db):
@@ -230,4 +292,4 @@ async def test_before_write_denial_does_not_create_table(db):
     denied = AsyncMock(side_effect=ImportProblem("Access revoked"))
     with pytest.raises(ImportProblem, match="Access revoked"):
         await run(db, plan(), stream({"n": 1}), before_write=denied)
-    assert not await db.table_exists("items")
+    assert not await db.table_names()

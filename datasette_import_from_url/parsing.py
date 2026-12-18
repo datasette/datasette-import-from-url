@@ -1,5 +1,6 @@
 """Streaming readers for the tabular formats supported by Datasette Lite."""
 
+import asyncio
 import codecs
 import csv
 import io
@@ -51,7 +52,13 @@ class _Stream:
             return b""
         while True:
             if not self.buffer:
-                self.buffer = memoryview(await anext(self.parts, b""))
+                part = anext(self.parts, b"")
+                if self.decoder:
+                    # aiocsv's C iterator doesn't forward throw() to a suspended
+                    # read. Give asyncio a task it can cancel to unwind the HTTP
+                    # stream before the import finishes cleaning up.
+                    part = asyncio.ensure_future(part)
+                self.buffer = memoryview(await part)
             if not self.buffer:
                 if self.preview and self.info.get("truncated"):
                     raise _PreviewEnd

@@ -1,3 +1,4 @@
+import asyncio
 import codecs
 import json
 
@@ -12,6 +13,28 @@ pytestmark = pytest.mark.asyncio
 async def chunks(data, size=1):
     for i in range(0, len(data), size):
         yield data[i : i + size]
+
+
+async def test_cancelling_csv_read_closes_blocked_download():
+    waiting = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def download():
+        try:
+            yield b"name,number\nA,1\n"
+            waiting.set()
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    rows = read_rows(download(), format="csv", info={"delimiter": ","})
+    assert await anext(rows) == {"name": "A", "number": "1"}
+    pending = asyncio.create_task(anext(rows))
+    await asyncio.wait_for(waiting.wait(), timeout=2)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert closed.is_set()
 
 
 async def parse(data, info, format="json", *, preview=True, size=1, json_key=None):

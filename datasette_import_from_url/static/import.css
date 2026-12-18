@@ -205,8 +205,24 @@ dialog.import-from-url [hidden] {
   color: var(--muted);
 }
 
-.import-from-url .ifu-back {
+.import-from-url .ifu-back,
+.import-from-url .ifu-cancel {
   margin-right: auto;
+}
+
+.import-from-url .ifu-staging {
+  justify-self: start;
+  font-weight: 600;
+}
+
+.import-from-url .ifu-cancel {
+  background: transparent;
+  color: #b91c1c;
+  border: 1px solid currentColor;
+}
+
+.import-from-url .ifu-cancel:hover {
+  background: #fff1f1;
 }
 
 .import-from-url progress {

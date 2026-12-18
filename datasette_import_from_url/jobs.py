@@ -15,7 +15,13 @@ from .writer import write_rows
 
 
 async def setup_history(datasette):
-    await datasette.get_internal_database().execute_write("""
+    await datasette.get_internal_database().execute_write_fn(_setup_history)
+    datasette._import_from_url_tasks = {}
+
+
+def _setup_history(conn):
+    # Run the migration under a single write lock if several workers start up.
+    conn.execute("""
         create table if not exists import_from_url_history (
             id text primary key,
             actor_id text,
@@ -28,8 +34,19 @@ async def setup_history(datasette):
             row_count integer not null default 0,
             created_at text not null default current_timestamp,
             finished_at text,
-            error text
+            error text,
+            staging_table text
         )
+    """)
+    columns = conn.execute("pragma table_info(import_from_url_history)")
+    if "staging_table" not in {row[1] for row in columns}:
+        conn.execute(
+            "alter table import_from_url_history add column staging_table text"
+        )
+    conn.execute("""
+        create index if not exists import_from_url_active
+        on import_from_url_history(database_name, staging_table)
+        where finished_at is null
     """)
 
 
@@ -40,14 +57,15 @@ def actor_id(actor):
 
 async def enqueue(ds, actor, source, preview, plan):
     job_id = uuid.uuid4().hex
+    staging_table = "_import_" + uuid.uuid4().hex
     url = source_url(source.url, source.headers)
     operation = (
         "create" if source.table is None else "upsert" if source.upsert else "append"
     )
     await ds.get_internal_database().execute_write(
         """insert into import_from_url_history
-           (id, actor_id, database_name, table_name, source_origin, format, operation, status)
-           values (?, ?, ?, ?, ?, ?, ?, 'pending')""",
+           (id, actor_id, database_name, table_name, source_origin, format, operation, staging_table, status)
+           values (?, ?, ?, ?, ?, ?, ?, ?, 'pending')""",
         [
             job_id,
             actor_id(actor),
@@ -56,6 +74,7 @@ async def enqueue(ds, actor, source, preview, plan):
             f"{url.scheme}://{url.netloc.decode()}",
             plan["format"],
             operation,
+            staging_table,
         ],
     )
     # Datasette retains finished callables for /-/tasks. Pop the inputs on
@@ -63,7 +82,12 @@ async def enqueue(ds, actor, source, preview, plan):
     inputs = [(actor, source, preview, plan)]
 
     async def run(datasette):
-        await run_job(datasette, job_id, *inputs.pop())
+        tasks = datasette._import_from_url_tasks
+        tasks[job_id] = asyncio.current_task()
+        try:
+            await run_job(datasette, job_id, staging_table, *inputs.pop())
+        finally:
+            tasks.pop(job_id, None)
 
     contextvars.Context().run(
         ds.add_background_task, run, name=f"import-from-url-{job_id}"
@@ -71,17 +95,44 @@ async def enqueue(ds, actor, source, preview, plan):
     return job_id
 
 
-async def run_job(ds, job_id, actor, source, preview, plan):
+async def cancel_job(ds, job_id):
+    # Compete with the transition to 'writing' in one SQLite update. Once
+    # publication starts, we cannot safely promise to undo the transaction.
+    result = await ds.get_internal_database().execute_write(
+        """update import_from_url_history set status='cancelling'
+           where id=? and status in ('pending', 'running')""",
+        [job_id],
+    )
+    if not result.rowcount:
+        return False
+    # Interrupt a stalled network read promptly. A job that hasn't launched
+    # yet or runs in another worker will pick up the history change itself.
+    task = ds._import_from_url_tasks.get(job_id)
+    if task and not task.cancelling():
+        task.cancel()
+    return True
+
+
+async def run_job(ds, job_id, staging_table, actor, source, preview, plan):
     internal = ds.get_internal_database()
     last_update = 0
     count = 0
 
     async def status(state, error=None):
+        if state in ("running", "writing"):
+            result = await internal.execute_write(
+                """update import_from_url_history set status=?, row_count=?
+                   where id=? and status in ('pending', 'running')""",
+                [state, count, job_id],
+            )
+            if not result.rowcount:
+                ds._import_from_url_tasks.pop(job_id, None)
+                raise asyncio.CancelledError
+            return
         await internal.execute_write(
             """update import_from_url_history set status=?, row_count=?, error=?,
-               finished_at=case when ? in ('completed', 'cancelled', 'failed')
-               then current_timestamp end where id=?""",
-            [state, count, error, state, job_id],
+               finished_at=current_timestamp where id=?""",
+            [state, count, error, job_id],
         )
 
     async def progress(n):
@@ -112,7 +163,16 @@ async def run_job(ds, job_id, actor, source, preview, plan):
         await status("running")
         db = await check()
         async with aclosing(confirmed_rows(source, preview)) as rows:
-            count = await write_rows(ds, db, actor, plan, rows, progress, before_write)
+            count = await write_rows(
+                ds,
+                db,
+                actor,
+                plan,
+                rows,
+                progress,
+                before_write,
+                staging_table=staging_table,
+            )
     except asyncio.CancelledError:
         await status("cancelled")
         raise
