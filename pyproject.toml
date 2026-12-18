@@ -45,5 +45,5 @@ asyncio_mode = "strict"
 asyncio_default_fixture_loop_scope = "function"
 
 [tool.setuptools.package-data]
-datasette_import_from_url = ["static/*"]
+datasette_import_from_url = ["static/*", "agent_guide.md"]
 

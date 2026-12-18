@@ -40,6 +40,12 @@ If every nonblank, non-null value in a sampled column is a JSON object, **Unpack
 
 Try [Movie Scene Map’s filming locations](https://moviescenemap.com/data/filming-locations.geojson). Select `properties` under **Unpack JSON** to get columns such as `name`, `latitude` and `longitude` for each feature.
 
+## Datasette Agent
+
+With [datasette-agent](https://github.com/datasette/datasette-agent) installed, ask it to suggest an import. Its `preview_import_url` tool shows the full URL and asks before fetching it. Check the URL for private data. The preview goes to the model and is saved in the chat. Use a direct public URL since the tool stops at redirects.
+
+The `show_import_url_form` tool opens a prefilled dialog for review. You still choose **Preview rows** and **Start import**. For private URLs or custom headers, use the dialog directly.
+
 ## Linking to an import
 
 Add `#import-from-url` to a database or table URL to open the dialog. The link can prefill both steps. Nothing is fetched until you click **Preview rows**.
@@ -63,9 +69,9 @@ The plugin only accepts public HTTP and HTTPS URLs on their default ports. Anyon
 
 ## Development
 
-Run the tests from a checkout with `uv run pytest`. To include the browser test, run the following commands.
+Run the tests from a checkout with `uv run pytest`. To include the browser and Agent tests, run the following commands.
 
 ```bash
 uv run --with playwright playwright install chromium
-uv run --with playwright pytest
+uv run --with playwright --with datasette-agent python -m pytest
 ```

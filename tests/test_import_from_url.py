@@ -54,7 +54,7 @@ def download(monkeypatch):
     state = {"data": b"id,name,skip\n1,London,x\n2,Tokyo,y\n", "requests": []}
 
     @asynccontextmanager
-    async def open_source(url, headers, *, preview, info):
+    async def open_source(url, headers, *, preview, info, follow_redirects=True):
         state["requests"].append((url, headers, preview))
 
         async def chunks():

@@ -18,14 +18,17 @@ from .network import open_source, source_url
 from .parsing import read_rows
 
 
-class Source(BaseModel):
+class PublicSource(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     database: str
-    table: str | None = None
-    url: str = Field(max_length=16384)
-    headers: dict[str, str] = Field(default_factory=dict)
+    url: str = Field(max_length=16384, description="Public data URL without secrets")
+    table: str | None = Field(default=None, description="Existing table to import into")
     format: Literal["auto", "csv", "tsv", "json"] = "auto"
     json_key: str | None = None
+
+
+class Source(PublicSource):
+    headers: dict[str, str] = Field(default_factory=dict)
 
 
 class Column(BaseModel):
@@ -88,8 +91,14 @@ async def sniff(chunks, source, content_type):
 
 
 @asynccontextmanager
-async def download(source, info, *, preview):
-    async with open_source(source.url, source.headers, preview=preview, info=info) as (
+async def download(source, info, *, preview, follow_redirects=True):
+    async with open_source(
+        source.url,
+        source.headers,
+        preview=preview,
+        info=info,
+        follow_redirects=follow_redirects,
+    ) as (
         chunks,
         content_type,
     ):
@@ -202,10 +211,15 @@ def unpack_candidates(rows, sources):
     return candidates
 
 
-async def sample(ds, source, actor):
+async def sample(ds, source, actor, *, follow_redirects=True):
     info = {}
     try:
-        async with asyncio.timeout(40), download(source, info, preview=True) as stream:
+        async with (
+            asyncio.timeout(40),
+            download(
+                source, info, preview=True, follow_redirects=follow_redirects
+            ) as stream,
+        ):
             rows = [row async for row in stream]
     except TimeoutError:
         raise ImportProblem("The preview timed out.") from None

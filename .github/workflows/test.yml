@@ -22,6 +22,11 @@ jobs:
     - name: Install dependencies
       run: |
         pip install . --group dev
+    - name: Include optional Agent and browser tests
+      if: matrix.python-version == '3.13'
+      run: |
+        pip install 'datasette-agent>=0.7a1' playwright
+        playwright install --with-deps chromium
     - name: Run tests
       run: |
         python -m pytest

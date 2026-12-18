@@ -13,6 +13,14 @@ BASE = "/-/import-from-url"
 
 
 @hookimpl
+def register_agent_tools(datasette):
+    # This hook and the tool classes are provided by optional datasette-agent.
+    from .agent_tools import get_agent_tools
+
+    return get_agent_tools()
+
+
+@hookimpl
 def register_actions():
     return [
         Action(
@@ -131,9 +139,14 @@ async def suggest_table(db, url):
 
 @post(Source)
 async def preview_view(ds, actor, source):
+    data = await preview_data(ds, actor, source)
+    return respond(data)
+
+
+async def preview_data(ds, actor, source, *, follow_redirects=True):
     db = await authorized(ds, actor, source.database, source.table)
     url = source_url(source.url, source.headers)
-    result = await sample(ds, source, actor)
+    result = await sample(ds, source, actor, follow_redirects=follow_redirects)
     name = source.table or await suggest_table(db, url)
     target = await target_columns(db, source.table)
     result.update(
@@ -147,7 +160,7 @@ async def preview_view(ds, actor, source):
             )
         ),
     )
-    return respond(result)
+    return result
 
 
 @post(Confirmation)

@@ -24,7 +24,7 @@ async def browser_app(tmp_path, monkeypatch):
     fetches = []
 
     @asynccontextmanager
-    async def open_source(url, headers, *, preview, info):
+    async def open_source(url, headers, *, preview, info, follow_redirects=True):
         fetches.append((url, headers, preview))
         if preview and url.endswith("places.csv"):
             info["content_length"] = 12_345_678
@@ -344,6 +344,52 @@ async def test_unpack_csv_into_existing_table(browser_app, options, destination)
         ("A", 3, "A" if destination else "original"),
         ("B", 4, "B" if destination else None),
     ]
+
+
+async def test_agent_panel_opens_suggestion_without_fetching(browser_app):
+    tools = pytest.importorskip("datasette_agent.tools")
+    messages = pytest.importorskip("datasette_agent.messages")
+    page, _, db, fetches = browser_app
+    actor = {"id": "root"}
+    ds = db.ds
+    response = await ds.client.post("/-/agent/api/conversations", json={}, actor=actor)
+    conversation = response.json()["conversation_id"]
+    tool = next(
+        t for t in await tools.get_agent_tools(ds) if t.name == "show_import_url_form"
+    )
+    url = "https://example.org/orders.csv"
+    result = await tools.execute_agent_tool(
+        tool,
+        ds,
+        actor,
+        conversation_id=conversation,
+        supports_browser_tasks=True,
+        arguments={
+            "database": "data",
+            "url": url,
+            "table_name": "orders",
+            "unpack": ["payload"],
+            "pk": "payload.id",
+            "name": {"payload.id": "order_id"},
+        },
+    )
+    await messages.insert_message(
+        ds.get_internal_database(),
+        conversation,
+        messages.make_tool_message_dict(tool.name, result, "suggestion"),
+    )
+    await page.goto(f"http://localhost/prefix/-/agent/{conversation}")
+    dialog = page.frame_locator(".agent-panel-frame-ready").get_by_role(
+        "dialog", name="Import from URL"
+    )
+    await expect(dialog.get_by_label("URL", exact=True)).to_have_value(url)
+    assert not fetches
+    await dialog.get_by_role("button", name="Preview rows").click()
+    await expect(dialog.get_by_label("Unpack JSON from payload")).to_be_checked()
+    await expect(dialog.locator(".ifu-pk option:checked")).to_have_text("order_id")
+    await expect(dialog.get_by_label("Type for payload", exact=True)).to_have_value("")
+    assert fetches == [(url, {}, True)]
+    assert not await db.table_exists("orders")
 
 
 async def test_share_column_settings_without_pasted_url(browser_app):

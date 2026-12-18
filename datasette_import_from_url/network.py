@@ -194,7 +194,7 @@ async def body_chunks(response, preview, info):
 
 
 @asynccontextmanager
-async def open_source(url, headers, *, preview, info):
+async def open_source(url, headers, *, preview, info, follow_redirects=True):
     """Yield (body chunk iterator, content type), closing even on early exit."""
     url = source_url(url, headers)
     # A pool per fetch with no idle connections drops the socket on early
@@ -225,6 +225,10 @@ async def open_source(url, headers, *, preview, info):
                         response.status in (301, 302, 303, 307, 308)
                         and "location" in fields
                     ):
+                        if not follow_redirects:
+                            raise ImportProblem(
+                                "The URL redirected. Ask the user for a direct data URL."
+                            )
                         next_url = checked_url(fields["location"], url)
                         if url.scheme == "https" and next_url.scheme != "https":
                             raise ImportProblem(
