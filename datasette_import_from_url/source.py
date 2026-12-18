@@ -92,8 +92,25 @@ async def sniff(chunks, source, content_type):
     return detect_format(url, content_type, bytes(prefix)), replay()
 
 
+async def _track_bytes(chunks, info, progress):
+    # Count the original bytes, including the BOM and delimiters, before parsing.
+    total = info.get("content_length")
+    if not total or not 0 < total < 2**53:
+        info["content_length"] = None  # Must fit in SQLite and a JS safe integer.
+    info["bytes_read"] = 0
+    async for chunk in chunks:
+        info["bytes_read"] += len(chunk)
+        if info["content_length"]:
+            # CORS can hide a Content-Encoding header even when Fetch decodes
+            # the body. Stop using the length if it proves inconsistent.
+            if info["bytes_read"] > info["content_length"]:
+                info["content_length"] = None
+            await progress()
+        yield chunk
+
+
 @asynccontextmanager
-async def download(source, info, *, preview, follow_redirects=True):
+async def download(source, info, *, preview, follow_redirects=True, progress=None):
     async with open_source(
         source.url,
         source.headers,
@@ -106,6 +123,8 @@ async def download(source, info, *, preview, follow_redirects=True):
     ):
         if preview:
             info["format"], chunks = await sniff(chunks, source, content_type)
+        elif progress is not None:
+            chunks = _track_bytes(chunks, info, progress)
         async with aclosing(
             read_rows(
                 chunks,
@@ -272,10 +291,12 @@ def verify(ds, source, actor):
         ) from None
 
 
-async def confirmed_rows(source, preview):
+async def confirmed_rows(source, preview, progress):
     # Exit the download context before the final database write. No socket
     # remains open while a potentially long transaction is in progress.
-    async with download(source, preview["info"], preview=False) as stream:
+    async with download(
+        source, preview["info"], preview=False, progress=progress
+    ) as stream:
         for expected in preview["sample"]:
             row = await anext(stream, None)
             if row is None or digest(row) != expected:

@@ -1,6 +1,7 @@
 from datasette import PayloadTooLarge, Response, hookimpl
 from datasette.permissions import Action, PermissionSQL
 from datasette.resources import DatabaseResource, TableResource
+from jinja2.filters import do_filesizeformat
 from pydantic import ValidationError
 
 from .errors import ImportProblem
@@ -275,9 +276,19 @@ async def status_view(datasette, request):
     data = {
         "status": row["status"],
         "row_count": row["row_count"],
+        "table_name": row["table_name"],
+        "format": row["format"],
+        "source_origin": row["source_origin"],
         "error": row["error"],
         "table_url": table_url,
     }
+    if row["content_length"]:
+        data.update(
+            bytes_read=row["bytes_read"],
+            content_length=row["content_length"],
+            downloaded=do_filesizeformat(row["bytes_read"]),
+            size=do_filesizeformat(row["content_length"]),
+        )
     if (
         row["status"] == "running"
         and row["row_count"]

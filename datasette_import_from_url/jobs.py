@@ -36,14 +36,23 @@ def _setup_history(conn):
             created_at text not null default current_timestamp,
             finished_at text,
             error text,
-            staging_table text
+            staging_table text,
+            bytes_read integer not null default 0,
+            content_length integer
         )
     """)
-    columns = conn.execute("pragma table_info(import_from_url_history)")
-    if "staging_table" not in {row[1] for row in columns}:
-        conn.execute(
-            "alter table import_from_url_history add column staging_table text"
-        )
+    columns = {
+        row[1] for row in conn.execute("pragma table_info(import_from_url_history)")
+    }
+    for name, definition in (
+        ("staging_table", "text"),
+        ("bytes_read", "integer not null default 0"),
+        ("content_length", "integer"),
+    ):
+        if name not in columns:
+            conn.execute(
+                f"alter table import_from_url_history add column {name} {definition}"
+            )
     conn.execute("""
         create index if not exists import_from_url_active
         on import_from_url_history(database_name, staging_table)
@@ -116,31 +125,40 @@ async def cancel_job(ds, job_id):
 
 async def run_job(ds, job_id, staging_table, actor, source, preview, plan):
     internal = ds.get_internal_database()
+    info = preview["info"]
     last_update = 0
     count = 0
 
     async def status(state, error=None):
+        values = [state, count, info.get("bytes_read", 0), info.get("content_length")]
         if state in ("running", "writing"):
             result = await internal.execute_write(
-                """update import_from_url_history set status=?, row_count=?
+                """update import_from_url_history
+                   set status=?, row_count=?, bytes_read=?, content_length=?
                    where id=? and status in ('pending', 'running')""",
-                [state, count, job_id],
+                [*values, job_id],
             )
             if not result.rowcount:
                 ds._import_from_url_tasks.pop(job_id, None)
                 raise asyncio.CancelledError
             return
         await internal.execute_write(
-            """update import_from_url_history set status=?, row_count=?, error=?,
-               finished_at=current_timestamp where id=?""",
-            [state, count, error, job_id],
+            """update import_from_url_history
+               set status=?, row_count=?, bytes_read=?, content_length=?, error=?,
+                   finished_at=current_timestamp where id=?""",
+            [*values, error, job_id],
         )
 
-    async def progress(n):
+    async def progress(n=None):
+        # Downloads and committed batches share a write throttle. Publish the
+        # first batch immediately so the staging link becomes available.
         nonlocal last_update, count
-        count = n
-        if time.monotonic() - last_update >= 0.5:
-            last_update = time.monotonic()
+        first_batch = n is not None and count == 0
+        if n is not None:
+            count = n
+        now = time.monotonic()
+        if first_batch or now - last_update >= 0.5:
+            last_update = now
             await status("running")
 
     async def check():
@@ -164,7 +182,7 @@ async def run_job(ds, job_id, staging_table, actor, source, preview, plan):
     try:
         await status("running")
         db = await check()
-        async with aclosing(confirmed_rows(source, preview)) as rows:
+        async with aclosing(confirmed_rows(source, preview, progress)) as rows:
             count = await write_rows(
                 ds,
                 db,
