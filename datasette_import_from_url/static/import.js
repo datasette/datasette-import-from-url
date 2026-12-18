@@ -370,9 +370,9 @@
         data.format.toUpperCase(),
         `${data.limited ? "First " : ""}${count} ${count === 1 ? "row" : "rows"}`,
       ];
+      if (data.size) parts.push(data.size + " total");
       if (data.json_key != null) {
         parts.push(`Array “${data.json_key}”`);
-        parts.push("Use Back to choose a different array.");
       }
       find(".ifu-summary").textContent = parts.join(" · ");
       upsert.parentElement.hidden = !data.can_upsert;

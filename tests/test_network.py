@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import httpcore2
 import pytest
+from datasette.app import Datasette
 
 from datasette_import_from_url import network
 from datasette_import_from_url.errors import ImportProblem
@@ -174,11 +175,65 @@ async def test_blocked_redirect(transport, target):
     assert len(calls) == len(closed) == 1
 
 
+async def preview_response(transport, response):
+    calls, responses, closed = transport
+    responses.append(response)
+    ds = Datasette(memory=True)
+    try:
+        data = await sample(
+            ds, Source(database="data", url="https://example.org/c.csv"), None
+        )
+    finally:
+        ds.close()
+    assert len(calls) == len(closed) == 1
+    assert calls[0][1]["Range"] == f"bytes=0-{network.PREVIEW_BYTES - 1}"
+    return data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,headers,content_length,size",
+    [
+        (200, {"Content-Length": "123456"}, 123_456, "123.5 kB"),
+        (200, {}, None, None),
+        (200, {"Content-Length": "-1"}, None, None),
+        (200, {"Content-Length": "unknown"}, None, None),
+        (200, {"Transfer-Encoding": "chunked", "Content-Length": "123456"}, None, None),
+        (
+            206,
+            {"Content-Range": "bytes 0-1048575/41200000", "Content-Length": "1048576"},
+            41_200_000,
+            "41.2 MB",
+        ),
+        (206, {"Content-Range": "bytes 0-1048575/2500000000"}, 2_500_000_000, "2.5 GB"),
+        (206, {"Content-Length": "1048576"}, None, None),
+        (
+            206,
+            {"Content-Range": "bytes 0-1048575/*", "Content-Length": "1048576"},
+            None,
+            None,
+        ),
+        (206, {"Content-Range": "invalid/41200000"}, None, None),
+        (206, {"Content-Range": "bytes 0-1048575/123456"}, None, None),
+    ],
+)
+async def test_preview_reports_full_download_size(
+    transport, status, headers, content_length, size
+):
+    async def chunks():
+        yield b"id,name\n" + b"1,one\n" * 20
+        pytest.fail("Read beyond the sample to determine the file size")
+
+    data = await preview_response(
+        transport, httpcore2.Response(status, headers=headers, content=chunks())
+    )
+    assert data["content_length"] == content_length
+    assert data["size"] == size
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["rows", "bytes"])
 async def test_preview_stops_and_closes(transport, mode):
-    calls, responses, closed = transport
-
     async def chunks():
         yield b"id,name\n1,one\n"
         if mode == "rows":
@@ -189,17 +244,6 @@ async def test_preview_stops_and_closes(transport, mode):
                 yield b"x" * 65536
         pytest.fail("Consumed another chunk after reaching preview limit")
 
-    responses.append(httpcore2.Response(200, content=chunks()))
-    from datasette.app import Datasette
-
-    ds = Datasette(memory=True)
-    try:
-        data = await sample(
-            ds, Source(database="data", url="https://example.org/c.csv"), None
-        )
-    finally:
-        ds.close()
+    data = await preview_response(transport, httpcore2.Response(200, content=chunks()))
     assert data["limited"]
     assert len(data["rows"]) == (20 if mode == "rows" else 1)
-    assert len(closed) == 1
-    assert calls[0][1]["Range"] == f"bytes=0-{network.PREVIEW_BYTES - 1}"

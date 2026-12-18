@@ -26,6 +26,8 @@ async def browser_app(tmp_path, monkeypatch):
     @asynccontextmanager
     async def open_source(url, headers, *, preview, info):
         fetches.append((url, headers, preview))
+        if preview and url.endswith("places.csv"):
+            info["content_length"] = 12_345_678
 
         async def chunks():
             if url.endswith("arrays.json"):
@@ -92,6 +94,9 @@ async def test_create_then_upsert(browser_app):
     second = "https://example.org/updates.csv"
     await preview(first)
     await dialog.get_by_role("cell", name="Paris").wait_for()
+    await expect(dialog.locator(".ifu-summary")).to_have_text(
+        "CSV · 1 row · 12.3 MB total"
+    )
     key = dialog.get_by_role("combobox", name="Primary key")
     chosen = key.locator("option:checked")
     assert await chosen.inner_text() == "Add id_ (integer primary key)"
@@ -111,6 +116,7 @@ async def test_create_then_upsert(browser_app):
     await page.get_by_text("Paris", exact=True).first.wait_for()
 
     await preview(second)
+    await expect(dialog.locator(".ifu-summary")).to_have_text("CSV · 2 rows")
     await dialog.get_by_label("Destination for key").select_option("place_id")
     upsert = dialog.get_by_role("checkbox", name="Update rows")
     assert not await upsert.is_checked()

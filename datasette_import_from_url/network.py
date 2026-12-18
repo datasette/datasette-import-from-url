@@ -162,6 +162,25 @@ def source_url(raw_url, headers):
     return url
 
 
+def download_size(status, headers):
+    if status == 206:
+        # Content-Length here describes only the range we requested.
+        match = re.fullmatch(
+            r"bytes ([0-9]{1,20})-([0-9]{1,20})/([0-9]{1,20})",
+            headers.get("content-range", "").strip(),
+            re.IGNORECASE,
+        )
+        if match:
+            start, end, total = map(int, match.groups())
+            if start <= end < total:
+                return total
+    elif status == 200 and "transfer-encoding" not in headers:
+        length = headers.get("content-length", "").strip()
+        if re.fullmatch(r"[0-9]{1,20}", length):
+            return int(length)
+    return None
+
+
 async def body_chunks(response, preview, info):
     left = PREVIEW_BYTES
     async for chunk in response.aiter_stream():
@@ -225,6 +244,8 @@ async def open_source(url, headers, *, preview, info):
                         raise ImportProblem(
                             "The server must support an uncompressed response."
                         )
+                    if preview:
+                        info["content_length"] = download_size(response.status, fields)
                     yield (
                         body_chunks(response, preview, info),
                         fields.get("content-type", ""),

@@ -24,7 +24,7 @@ datasette serve --create data.db --internal internal.db --root
 ## Usage
 
 1. Open a database page to create a table or a table page to add rows. Choose **Import from URL** from the actions menu.
-2. Paste a URL and click **Preview rows**. The preview stops after 20 rows or 1 MiB, whichever comes first. For authenticated HTTPS requests, expand **Custom HTTP headers** and enter one header per line.
+2. Paste a URL and click **Preview rows**. The preview stops after 20 rows or 1 MiB, whichever comes first. It shows the full file size when the server reports it. For authenticated HTTPS requests, expand **Custom HTTP headers** and enter one header per line.
 3. For a new table, rename or skip columns, check their types and choose a primary key or let the plugin add an integer ID. For an existing table, map the columns and optionally enable **upsert** to update rows with matching primary keys.
 4. Click **Start import**. You can close the dialog while the import runs in the background. If the import fails, the table is left unchanged.
 

@@ -8,6 +8,7 @@ from contextlib import aclosing, asynccontextmanager
 from typing import Literal
 
 from itsdangerous import BadSignature
+from jinja2.filters import do_filesizeformat
 from pydantic import BaseModel, ConfigDict, Field
 from sqlite_utils.utils import TypeTracker
 
@@ -154,6 +155,7 @@ async def sample(ds, source, actor):
         raise ImportProblem(
             "Expected 1 to 2,000 columns with names up to 1,024 characters."
         )
+    content_length = info.pop("content_length", None)
     token = ds.sign(
         {
             "expires": time.time() + 1800,
@@ -166,6 +168,10 @@ async def sample(ds, source, actor):
     return {
         "token": token,
         "format": info["format"],
+        "content_length": content_length,
+        "size": do_filesizeformat(content_length)
+        if content_length is not None
+        else None,
         "rows": rows,
         "columns": [{"name": name, "type": t} for name, t in types.items()],
         "limited": bool(info.get("truncated")),
