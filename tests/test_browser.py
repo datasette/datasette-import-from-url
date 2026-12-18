@@ -14,10 +14,17 @@ playwright = pytest.importorskip("playwright.async_api")
 pytestmark = pytest.mark.asyncio
 expect = playwright.expect
 DATABASE = "http://localhost/prefix/data"
+STREAM_START = b"city\n" + b"Paris\n" * (writer.BATCH_ROWS + 1)
+STREAM_END = b"Rome\n" * writer.BATCH_ROWS
+
+
+@pytest.fixture
+def finish_stream():
+    return asyncio.Event()
 
 
 @pytest_asyncio.fixture
-async def browser_app(tmp_path, monkeypatch):
+async def browser_app(tmp_path, monkeypatch, finish_stream):
     path = tmp_path / "data.db"
     path.touch()
     ds = Datasette([str(path)], settings={"base_url": "/prefix/"})
@@ -27,8 +34,11 @@ async def browser_app(tmp_path, monkeypatch):
     @asynccontextmanager
     async def open_source(url, headers, *, preview, info, follow_redirects=True):
         fetches.append((url, headers, preview))
-        if preview and url.endswith("places.csv"):
+        if preview and url.endswith(("places.csv", "stream.csv")):
+            # The preview's length can be stale or absent on the full download.
             info["content_length"] = 12_345_678
+        elif url.endswith("sized-stream.csv"):
+            info["content_length"] = len(STREAM_START) + len(STREAM_END)
 
         async def chunks():
             if url.endswith("arrays.json"):
@@ -54,10 +64,12 @@ async def browser_app(tmp_path, monkeypatch):
             elif url.endswith("duplicates.csv"):
                 yield b"code,city\n1,Paris\n1,Lyon\n"
             elif url.endswith("stream.csv"):
-                yield b"city\n" + b"Paris\n" * (writer.BATCH_ROWS + 1)
+                yield STREAM_START
                 if not preview:
-                    # Hold the download open until the user cancels it.
-                    await asyncio.Event().wait()
+                    # Pause after a committed batch so we can inspect progress.
+                    await finish_stream.wait()
+                if url.endswith("sized-stream.csv"):
+                    yield STREAM_END
             else:
                 yield b"key,label\n1,Lyon\n2,Nice\n"
 
@@ -168,7 +180,9 @@ async def test_create_then_upsert(browser_app):
 
 async def test_back_to_preview_after_failed_import(browser_app):
     page, dialog, db, fetches = browser_app
-    await page.goto(DATABASE + "#import-from-url?url=https://example.org/duplicates.csv")
+    await page.goto(
+        DATABASE + "#import-from-url?url=https://example.org/duplicates.csv"
+    )
     await dialog.get_by_role("button", name="Preview rows").click()
     name = dialog.get_by_label("Table name")
     key = dialog.get_by_role("combobox", name="Primary key")
@@ -185,7 +199,12 @@ async def test_back_to_preview_after_failed_import(browser_app):
     await expect(dialog.get_by_role("alert")).to_contain_text("duplicate key")
     assert not await db.table_exists("towns")
 
+    # Simulate returning from the staging table with the failed job in history.
+    await page.evaluate(
+        "history.replaceState({ importFromUrlJob: 'a'.repeat(32), other: 1 }, '')"
+    )
     await back.click()
+    assert await page.evaluate("history.state") == {"other": 1}
     await expect(dialog.get_by_role("alert")).not_to_be_visible()
     await expect(name).to_have_value("towns")
     await expect(key.locator("option:checked")).to_have_text("code")
@@ -203,24 +222,135 @@ async def test_back_to_preview_after_failed_import(browser_app):
 
 async def test_view_rows_and_cancel_import(browser_app):
     page, dialog, db, _ = browser_app
-    await page.goto(DATABASE + "#import-from-url?url=https://example.org/stream.csv")
+    await page.goto(
+        DATABASE + "#import-from-url?url=https://example.org/stream.csv"
+        "&metadata.source=City+records&table_name=city_records&expected_rows=2500"
+    )
     await dialog.get_by_role("button", name="Preview rows").click()
     await dialog.get_by_role("button", name="Start import").click()
     rows = dialog.get_by_role("link", name="View rows so far")
-    await expect(rows).to_have_attribute("target", "_blank")
-    async with page.expect_popup() as popup:
-        await rows.click()
-    table = await popup.value
-    await table.get_by_text("Paris", exact=True).first.wait_for(timeout=5000)
-    assert table.url.startswith(DATABASE + "/_import_")
-    assert not await db.table_exists("stream")
-    await table.close()
+    await expect(rows).to_be_visible()
+    context = dialog.locator(".ifu-context")
+    await expect(context.locator("strong")).to_have_text("City records")
+    await expect(context).to_contain_text("CSV from example.org")
+    await expect(context.locator("code")).to_have_text("city_records")
+    await expect(dialog.locator(".ifu-percent")).to_have_text("40%")
+    assert await rows.get_attribute("target") is None
+    await rows.click()
+    await page.get_by_text("Paris", exact=True).first.wait_for()
+    assert page.url.startswith(DATABASE + "/_import_")
+    assert len(page.context.pages) == 1
+    assert not await db.table_exists("city_records")
 
+    await page.go_back()
+    await expect(rows).to_be_visible()
+    await expect(context.locator("strong")).to_have_text("City records")
+    await expect(context.locator("code")).to_have_text("city_records")
+    await expect(dialog.locator(".ifu-percent")).to_have_text("40%")
     await expect(dialog.get_by_role("button", name="Close")).to_be_visible()
-    await dialog.get_by_role("button", name="Cancel import").click()
+    await dialog.get_by_role("button", name="Cancel and discard").click()
     await expect(dialog.get_by_role("status")).to_have_text("Import cancelled.")
     await expect(rows).not_to_be_visible()
     assert not await db.table_names()
+
+    await dialog.get_by_role("button", name="Close").click()
+    await expect(page).to_have_url(DATABASE)
+    await page.goto(DATABASE + "#import-from-url")
+    await expect(dialog.get_by_role("button", name="Preview rows")).to_be_visible()
+
+
+@pytest.mark.parametrize("width", [390, 1100])
+async def test_stop_and_keep_rows(browser_app, width):
+    page, dialog, db, _ = browser_app
+    await page.set_viewport_size({"width": width, "height": 740})
+    await page.goto(
+        DATABASE + "#import-from-url?url=https://example.org/stream.csv&table_name=kept"
+    )
+    await dialog.get_by_role("button", name="Preview rows").click()
+    await dialog.get_by_role("button", name="Start import").click()
+    keep = dialog.get_by_role("button", name="Stop and keep rows")
+    discard = dialog.get_by_role("button", name="Cancel and discard")
+    await expect(keep).to_be_visible()
+    await expect(discard).to_be_visible()
+    await expect(dialog.get_by_role("button", name="Close")).to_be_visible()
+    assert await dialog.evaluate("el => el.scrollWidth <= el.clientWidth")
+    await keep.click()
+    await expect(dialog.get_by_role("status")).to_have_text("Kept 1,000 rows.")
+    await expect(keep).not_to_be_visible()
+    await expect(discard).not_to_be_visible()
+    await expect(
+        dialog.get_by_role("link", name="View rows so far")
+    ).not_to_be_visible()
+    await dialog.get_by_role("link", name="View table").click()
+    await expect(page).to_have_url(DATABASE + "/kept")
+    assert await db.table_names() == ["kept"]
+    assert (await db.execute("select count(*) from kept")).single_value() == 1000
+
+
+@pytest.mark.parametrize("hint", ["", "&expected_rows=2500"])
+async def test_progress_uses_full_download_length(browser_app, finish_stream, hint):
+    page, dialog, _, _ = browser_app
+    await page.goto(
+        DATABASE + "#import-from-url?url=https://example.org/sized-stream.csv" + hint
+    )
+    await dialog.get_by_role("button", name="Preview rows").click()
+    await expect(dialog.locator(".ifu-summary")).to_contain_text("12.3 MB total")
+    await dialog.get_by_role("button", name="Start import").click()
+    await expect(dialog.get_by_role("link", name="View rows so far")).to_be_visible()
+    progress = dialog.get_by_role("progressbar")
+    status = dialog.get_by_role("status")
+    total = len(STREAM_START) + len(STREAM_END)
+    await expect(progress).to_have_attribute("max", str(total))
+    await expect(progress).to_have_attribute("value", str(len(STREAM_START)))
+    await expect(dialog.locator(".ifu-percent")).to_have_text("54%")
+    await expect(status).to_have_text("Loaded 1,000 rows · 6.0 kB of 11.0 kB")
+
+    finish_stream.set()
+    await expect(status).to_have_text("Imported 2,001 rows.")
+    await expect(progress).not_to_be_visible()
+
+
+@pytest.mark.parametrize(
+    "estimate,existing",
+    [("2500", False), ("500", True), ("", False), ("0", True), ("12.5", False)],
+)
+async def test_expected_rows_is_only_a_hint(
+    browser_app, finish_stream, estimate, existing
+):
+    page, dialog, db, _ = browser_app
+    if existing:
+        await db.execute_write("create table stream(city text)")
+    url = DATABASE + ("/stream" if existing else "")
+    url += "#import-from-url?url=https://example.org/stream.csv"
+    if estimate:
+        url += "&expected_rows=" + estimate
+    await page.goto(url)
+    await dialog.get_by_role("button", name="Preview rows").click()
+    await dialog.get_by_role("button", name="Start import").click()
+    await expect(dialog.get_by_role("link", name="View rows so far")).to_be_visible()
+    progress = dialog.get_by_role("progressbar")
+    status = dialog.get_by_role("status")
+    percent = dialog.locator(".ifu-percent")
+    if estimate in ("2500", "500"):
+        await expect(progress).to_have_attribute("max", estimate)
+        await expect(progress).to_have_attribute("value", str(min(1000, int(estimate))))
+        await expect(status).to_contain_text(f"{int(estimate):,} expected")
+        if estimate == "2500":
+            await expect(percent).to_be_visible()
+            await expect(percent).to_have_text("40%")
+        else:
+            await expect(percent).not_to_be_visible()
+    else:
+        assert "expected_rows" not in page.url
+        assert await progress.get_attribute("value") is None
+        await expect(percent).not_to_be_visible()
+        await expect(status).to_have_text("Loaded 1,000 rows so far…")
+
+    finish_stream.set()
+    await expect(status).to_have_text("Imported 1,001 rows.")
+    await expect(dialog.get_by_role("link", name="View table")).to_be_visible()
+    await expect(progress).not_to_be_visible()
+    assert (await db.execute("select count(*) from stream")).first()[0] == 1001
 
 
 async def test_link_create_then_upsert(browser_app):
@@ -254,6 +384,9 @@ async def test_link_create_then_upsert(browser_app):
     await dialog.get_by_label("Table name").fill("cities")
     await start.click()
     await view.wait_for()
+    await expect(dialog.locator(".ifu-context")).to_have_text(
+        "CSV from example.org → cities"
+    )
     assert await db.primary_keys("cities") == ["place_id"]
     assert dict((await db.execute("select * from cities")).first()) == {
         "place_id": "1",
@@ -576,6 +709,7 @@ async def test_public_metadata_and_back(browser_app):
     await expect(dialog.get_by_label("Title", exact=True)).to_have_value("Places")
     await dialog.get_by_role("button", name="Start import").click()
     await dialog.get_by_role("link", name="View table").wait_for()
+    await expect(dialog.locator(".ifu-context strong")).to_have_text("Places")
     assert await db.ds.get_resource_metadata("data", "places") == {
         "title": "Places",
         "description": "City locations",
@@ -589,6 +723,7 @@ async def test_replacing_linked_url_removes_previous_attribution(browser_app):
     await page.goto(
         DATABASE + "#import-from-url?url=https://example.org/places.csv"
         "&metadata.source=Places&metadata.source_url=https://example.org/catalog"
+        "&expected_rows=500"
     )
     await expect(dialog.locator(".ifu-source input[type=checkbox]")).to_have_count(0)
     await dialog.get_by_label("URL", exact=True).fill(
