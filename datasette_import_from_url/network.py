@@ -1,0 +1,242 @@
+"""Public HTTP(S) downloads. Neither DNS resolution nor redirects are delegated to a proxy."""
+
+import asyncio
+import ipaddress
+import re
+import socket
+from contextlib import asynccontextmanager
+
+import httpcore2
+import httpx2
+
+from .errors import ImportProblem
+
+PREVIEW_BYTES = 1024 * 1024
+TIMEOUTS = {"connect": 10, "read": 30, "write": 10, "pool": 10}
+# is_global varies between Python versions. Exclude shared, special-purpose,
+# transition, documentation and cloud platform networks explicitly too.
+BLOCKED = tuple(
+    map(
+        ipaddress.ip_network,
+        (
+            "100.64.0.0/10",
+            "168.63.129.16/32",  # Azure platform virtual IP
+            "192.0.0.0/24",
+            "192.88.99.0/24",
+            "2001::/23",
+            "2001:db8::/32",
+            "2002::/16",
+            "3fff::/20",
+        ),
+    )
+)
+IPV6_UNICAST = ipaddress.ip_network("2000::/3")
+FORBIDDEN_HEADERS = {
+    "host",
+    "content-length",
+    "connection",
+    "transfer-encoding",
+    "upgrade",
+    "te",
+    "trailer",
+    "keep-alive",
+    "expect",
+    "range",
+    "accept-encoding",
+    "forwarded",
+    "via",
+    "x-real-ip",
+    "x-http-method-override",
+    "x-method-override",
+    "x-http-method",
+    "x-original-url",
+    "x-rewrite-url",
+}
+
+
+def check_address(address):
+    ip = ipaddress.ip_address(address)
+    if (
+        not ip.is_global
+        or ip.is_multicast
+        or ip.is_reserved
+        or (ip.version == 6 and ip not in IPV6_UNICAST)
+        or any(ip in network for network in BLOCKED)
+    ):
+        raise ImportProblem("Only public Internet addresses are allowed.")
+
+
+class PublicNetwork(httpcore2.AnyIOBackend):
+    async def connect_tcp(self, host, port, **kwargs):
+        # Use the original name for Host, TLS SNI and certificate verification.
+        # Only ever pass a checked numeric IP to the socket implementation.
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            # An absolute name avoids the host machine's DNS search suffixes.
+            async with asyncio.timeout(kwargs.get("timeout")):
+                answers = await asyncio.get_running_loop().getaddrinfo(
+                    host.rstrip(".") + ".", port, type=socket.SOCK_STREAM
+                )
+            addresses = list(dict.fromkeys(answer[4][0] for answer in answers))
+        else:
+            addresses = [str(ip)]
+        if not addresses:
+            raise ImportProblem("The server name could not be resolved.")
+        for address in addresses:
+            check_address(address)
+        async with asyncio.timeout(kwargs.get("timeout")):
+            for address in addresses:
+                try:
+                    return await super().connect_tcp(address, port, **kwargs)
+                except httpcore2.ConnectError:
+                    if address == addresses[-1]:
+                        raise
+
+
+def checked_url(value, base=None):
+    try:
+        if "\\" in value or any(ord(c) < 32 for c in value):
+            raise ValueError
+        url = base.join(value) if base else httpx2.URL(value)
+        host = url.raw_host.decode("ascii").rstrip(".").lower()
+        if (
+            url.scheme not in ("http", "https")
+            or not host
+            or url.userinfo
+            or url.port is not None  # HTTPX normalizes default ports to None
+            or "%" in host
+        ):
+            raise ValueError
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            if (
+                "." not in host
+                or host.endswith((".local", ".localhost", ".internal", ".home.arpa"))
+                or not re.fullmatch(r"[a-z0-9.-]+", host)
+                or ".." in host
+            ):
+                raise ValueError
+        else:
+            check_address(host)
+        return url
+    except (ValueError, httpx2.InvalidURL):
+        raise ImportProblem(
+            "Use a public HTTP or HTTPS URL on its default port, without credentials."
+        ) from None
+
+
+def source_url(raw_url, headers):
+    url = checked_url(raw_url)
+    if headers:
+        if url.scheme != "https":
+            raise ImportProblem("Custom headers require HTTPS.")
+        if sum(len(k) + len(v) for k, v in headers.items()) > 16384:
+            raise ImportProblem("Custom headers are too large.")
+        names = set()
+        for key, value in headers.items():
+            name = key.lower().replace("_", "-")
+            if (
+                not re.fullmatch(r"[a-zA-Z0-9_-]+", key)
+                or name in FORBIDDEN_HEADERS
+                or name.startswith(("proxy-", "x-forwarded-", "sec-"))
+                or name in names
+                or not re.fullmatch(r"[ -~]*", value)
+                or value.strip() != value
+            ):
+                raise ImportProblem("Invalid or reserved HTTP header.")
+            names.add(name)
+    elif url.scheme == "https":
+        # Like Lite, accept GitHub file and gist pages. Never silently send a
+        # user's custom headers to a different host.
+        match = re.fullmatch(r"/([^/]+/[^/]+)/blob/(.+)", url.path)
+        if url.host == "github.com" and match:
+            return url.copy_with(
+                host="raw.githubusercontent.com", path=f"/{match[1]}/{match[2]}"
+            )
+        if url.host == "gist.github.com" and re.fullmatch(r"/[^/]+/[^/]+/?", url.path):
+            return url.copy_with(
+                host="gist.githubusercontent.com", path=url.path.rstrip("/") + "/raw"
+            )
+    return url
+
+
+async def body_chunks(response, preview, info):
+    left = PREVIEW_BYTES
+    async for chunk in response.aiter_stream():
+        if preview:
+            if len(chunk) >= left:
+                info["truncated"] = True
+                yield chunk[:left]
+                return
+            left -= len(chunk)
+        yield chunk
+
+
+@asynccontextmanager
+async def open_source(url, headers, *, preview, info):
+    """Yield (body chunk iterator, content type), closing even on early exit."""
+    url = source_url(url, headers)
+    # A pool per fetch with no idle connections drops the socket on early
+    # exit, including HTTP/2 where closing a stream alone can leave it open.
+    try:
+        async with httpcore2.AsyncConnectionPool(
+            http2=True, network_backend=PublicNetwork(), max_keepalive_connections=0
+        ) as pool:
+            for _ in range(6):
+                request_headers = {
+                    "Host": url.netloc,
+                    "Accept-Encoding": "identity",
+                    **headers,
+                }
+                if preview:
+                    request_headers["Range"] = f"bytes=0-{PREVIEW_BYTES - 1}"
+                target = httpcore2.URL(
+                    scheme=url.raw_scheme, host=url.raw_host, target=url.raw_path
+                )
+                async with pool.stream(
+                    "GET",
+                    target,
+                    headers=request_headers,
+                    extensions={"timeout": TIMEOUTS},
+                ) as response:
+                    fields = httpx2.Headers(response.headers)
+                    if (
+                        response.status in (301, 302, 303, 307, 308)
+                        and "location" in fields
+                    ):
+                        next_url = checked_url(fields["location"], url)
+                        if url.scheme == "https" and next_url.scheme != "https":
+                            raise ImportProblem(
+                                "The server redirected to an insecure URL."
+                            )
+                        if next_url.netloc != url.netloc:
+                            headers = {}
+                        url = next_url
+                        continue
+                    if response.status != 200 and not (
+                        preview and response.status == 206
+                    ):
+                        raise ImportProblem(
+                            f"The source returned HTTP {response.status}."
+                        )
+                    if fields.get("content-encoding", "identity").lower() != "identity":
+                        raise ImportProblem(
+                            "The server must support an uncompressed response."
+                        )
+                    yield (
+                        body_chunks(response, preview, info),
+                        fields.get("content-type", ""),
+                    )
+                    return
+            raise ImportProblem("Too many redirects.")
+    except (TimeoutError, httpcore2.TimeoutException):
+        raise ImportProblem("The download timed out.") from None
+    except (
+        socket.gaierror,
+        UnicodeError,
+        httpcore2.NetworkError,
+        httpcore2.ProtocolError,
+    ):
+        raise ImportProblem("Unable to download data from the URL.") from None

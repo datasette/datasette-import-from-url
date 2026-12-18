@@ -1,1 +1,192 @@
-from datasette import hookimpl
+from datasette import PayloadTooLarge, Response, hookimpl
+from datasette.permissions import Action
+from datasette.resources import DatabaseResource, TableResource
+from pydantic import ValidationError
+
+from .errors import ImportProblem
+from .jobs import actor_id, enqueue, setup_history
+from .network import source_url
+from .permissions import Denied, authorized, make_plan, target_columns
+from .source import Confirmation, Source, sample, verify
+
+BASE = "/-/import-from-url"
+
+
+@hookimpl
+def register_actions():
+    return [
+        Action(
+            name="import-from-url",
+            description="Fetch public URLs on the server for data imports",
+            resource_class=DatabaseResource,
+            also_requires="view-database",
+        )
+    ]
+
+
+@hookimpl
+def startup(datasette):
+    return setup_history(datasette)
+
+
+@hookimpl
+def register_routes():
+    return [
+        (BASE + "/preview$", preview_view),
+        (BASE + "/start$", start_view),
+        (BASE + "/jobs/(?P<job_id>[0-9a-f]{32})$", status_view),
+    ]
+
+
+def action(ds, actor, database, table=None):
+    async def actions():
+        try:
+            await authorized(ds, actor, database, table, use=False)
+        except ImportProblem:
+            return []
+        attrs = {"data-import-from-url": ds.urls.path(BASE), "data-database": database}
+        if table is not None:
+            attrs["data-table"] = table
+        return [{"type": "button", "label": "Import from URL", "attrs": attrs}]
+
+    return actions
+
+
+@hookimpl
+def database_actions(datasette, actor, database):
+    return action(datasette, actor, database)
+
+
+@hookimpl
+def table_actions(datasette, actor, database, table):
+    return action(datasette, actor, database, table)
+
+
+@hookimpl
+def extra_js_urls(datasette, view_name):
+    if view_name in ("database", "table"):
+        return [datasette.static("import.js", plugin=__name__)]
+
+
+@hookimpl
+def extra_css_urls(datasette, view_name):
+    if view_name in ("database", "table"):
+        return [datasette.static("import.css", plugin=__name__)]
+
+
+def respond(data, status=200):
+    return Response.json(data, status=status, headers={"Cache-Control": "no-store"})
+
+
+def post(model):
+    def decorator(view):
+        async def wrapped(datasette, request):
+            if request.method != "POST":
+                return respond({"error": "POST required."}, 405)
+            if (
+                request.headers.get("content-type", "").split(";")[0].strip().lower()
+                != "application/json"
+            ):
+                return respond({"error": "Expected application/json."}, 415)
+            try:
+                data = model.model_validate_json(await request.post_body())
+                return await view(datasette, request.actor, data)
+            except PayloadTooLarge:
+                return respond({"error": "Request too large."}, 413)
+            except ValidationError:
+                return respond(
+                    {"error": "Invalid request. Check the URL and column settings."},
+                    400,
+                )
+            except ImportProblem as ex:
+                return respond(
+                    {"error": str(ex)}, 403 if isinstance(ex, Denied) else 400
+                )
+
+        return wrapped
+
+    return decorator
+
+
+async def suggest_table(db, url):
+    base = url.path.split("/")[-1].split(".")[0].strip() or "table"
+    existing = {s.lower() for s in await db.table_names() + await db.view_names()}
+    name = base
+    i = 0
+    while name.lower() in existing:
+        i += 1
+        name = f"{base}_{i}"
+    return name
+
+
+@post(Source)
+async def preview_view(ds, actor, source):
+    db = await authorized(ds, actor, source.database, source.table)
+    url = source_url(source.url, source.headers)
+    result = await sample(ds, source, actor)
+    name = source.table or await suggest_table(db, url)
+    target = await target_columns(db, source.table)
+    result.update(
+        table_name=name,
+        target_columns=target,
+        can_upsert=bool(
+            target
+            and any(c["pk"] for c in target)
+            and await ds.allowed_check(
+                action="update-row", actor=actor, resource=TableResource(db.name, name)
+            )
+        ),
+    )
+    return respond(result)
+
+
+@post(Confirmation)
+async def start_view(ds, actor, source):
+    db = await authorized(
+        ds,
+        actor,
+        source.database,
+        source.table,
+        create_name=source.table_name,
+        upsert=source.upsert,
+    )
+    preview = verify(ds, source, actor)
+    plan = await make_plan(db, source, preview)
+    job_id = await enqueue(ds, actor, source, preview, plan)
+    return respond({"status_url": ds.urls.path(f"{BASE}/jobs/{job_id}")}, 202)
+
+
+async def status_view(datasette, request):
+    if request.method != "GET":
+        return respond({"error": "GET required."}, 405)
+    row = (
+        await datasette.get_internal_database().execute(
+            "select * from import_from_url_history where id = ?",
+            [request.url_vars["job_id"]],
+        )
+    ).first()
+    if (
+        not row
+        or actor_id(request.actor) != row["actor_id"]
+        or not await datasette.allowed(
+            action="import-from-url",
+            actor=request.actor,
+            resource=DatabaseResource(row["database_name"]),
+        )
+    ):
+        return respond({"error": "Import not found."}, 404)
+    table_url = None
+    if row["status"] == "completed" and await datasette.allowed(
+        action="view-table",
+        actor=request.actor,
+        resource=TableResource(row["database_name"], row["table_name"]),
+    ):
+        table_url = datasette.urls.table(row["database_name"], row["table_name"])
+    return respond(
+        {
+            "status": row["status"],
+            "row_count": row["row_count"],
+            "error": row["error"],
+            "table_url": table_url,
+        }
+    )

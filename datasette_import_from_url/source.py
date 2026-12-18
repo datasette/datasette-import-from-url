@@ -1,0 +1,201 @@
+"""Preview a bounded sample and bind the confirmed import to it."""
+
+import asyncio
+import hashlib
+import json
+import time
+from contextlib import aclosing, asynccontextmanager
+from typing import Literal
+
+from itsdangerous import BadSignature
+from pydantic import BaseModel, ConfigDict, Field
+from sqlite_utils.utils import TypeTracker
+
+from .errors import ImportProblem
+from .network import open_source, source_url
+from .parsing import read_rows
+
+
+class Source(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    database: str
+    table: str | None = None
+    url: str = Field(max_length=16384)
+    headers: dict[str, str] = Field(default_factory=dict)
+    format: Literal["auto", "csv", "tsv", "json"] = "auto"
+    json_key: str | None = None
+
+
+class Column(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source: str
+    name: str = Field(min_length=1, max_length=1024)
+    type: str
+
+
+class Confirmation(Source):
+    token: str
+    table_name: str = Field(min_length=1, max_length=1024)
+    columns: list[Column] = Field(min_length=1, max_length=2000)
+    pk: str | None = None
+    upsert: bool = False
+
+
+def detect_format(url, content_type, prefix):
+    extension = url.path.rsplit(".", 1)[-1].lower()
+    mime = content_type.partition(";")[0].strip().lower()
+    if extension in ("ndjson", "jsonl", "json", "geojson"):
+        return "json"
+    if extension in ("csv", "tsv"):
+        return extension
+    if "json" in mime:
+        return "json"
+    if mime == "text/tab-separated-values":
+        return "tsv"
+    if prefix.removeprefix(b"\xef\xbb\xbf").lstrip().startswith((b"{", b"[")):
+        return "json"
+    if mime == "text/html":
+        raise ImportProblem("This URL returned HTML. Use the direct link to the data.")
+    return "tsv" if b"\t" in prefix.split(b"\n", 1)[0] else "csv"
+
+
+async def sniff(chunks, source, content_type):
+    if source.format != "auto":
+        return source.format, chunks
+    if source.json_key is not None:
+        return "json", chunks
+    url = source_url(source.url, source.headers)
+    # A fragment can be as short as a single byte. Look far enough to handle
+    # a split BOM, initial whitespace or a tab later in the first header.
+    prefix = bytearray()
+    async for chunk in chunks:
+        prefix.extend(chunk)
+        if len(prefix) >= 8192 or b"\n" in chunk or b"\r" in chunk:
+            break
+        if prefix.removeprefix(b"\xef\xbb\xbf").lstrip().startswith((b"{", b"[")):
+            break
+
+    async def replay():
+        if prefix:
+            yield bytes(prefix)
+        async for chunk in chunks:
+            yield chunk
+
+    return detect_format(url, content_type, bytes(prefix)), replay()
+
+
+@asynccontextmanager
+async def download(source, info, *, preview):
+    async with open_source(source.url, source.headers, preview=preview, info=info) as (
+        chunks,
+        content_type,
+    ):
+        if preview:
+            info["format"], chunks = await sniff(chunks, source, content_type)
+        async with aclosing(
+            read_rows(
+                chunks,
+                format=info["format"],
+                info=info,
+                preview=preview,
+                json_key=info.get("json_key", source.json_key),
+            )
+        ) as rows:
+            yield rows
+
+
+def digest(value):
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()
+
+
+def namespace(source, actor):
+    # Bind the token to the source and initiating actor without embedding the
+    # URL or credentials in the client-visible signed payload.
+    return "import-from-url:" + digest(
+        [source.model_dump(include=set(Source.model_fields)), (actor or {}).get("id")]
+    )
+
+
+def inferred_types(rows, fmt):
+    if fmt != "json":
+        tracker = TypeTracker()
+        for _ in tracker.wrap(rows):
+            pass
+        return tracker.types
+    types = {}
+    for row in rows:
+        for name, value in row.items():
+            seen = types.setdefault(name, set())
+            if value is not None:
+                seen.add(type(value))
+    return {
+        key: "text"
+        if not seen or seen - {int, float, bool}
+        else "float"
+        if float in seen
+        else "integer"
+        for key, seen in types.items()
+    }
+
+
+async def sample(ds, source, actor):
+    info = {}
+    try:
+        async with asyncio.timeout(40), download(source, info, preview=True) as stream:
+            rows = [row async for row in stream]
+    except TimeoutError:
+        raise ImportProblem("The preview timed out.") from None
+    if not rows:
+        raise ImportProblem("No complete rows found in the first 1 MB.")
+    types = inferred_types(rows, info["format"])
+    if not types or len(types) > 2000 or any(len(k) > 1024 for k in types):
+        raise ImportProblem(
+            "Expected 1 to 2,000 columns with names up to 1,024 characters."
+        )
+    token = ds.sign(
+        {
+            "expires": time.time() + 1800,
+            "info": info,
+            "sources": list(types),
+            "sample": [digest(row) for row in rows],
+        },
+        namespace=namespace(source, actor),
+    )
+    return {
+        "token": token,
+        "format": info["format"],
+        "rows": rows,
+        "columns": [{"name": name, "type": t} for name, t in types.items()],
+        "limited": bool(info.get("truncated")),
+        "json_key": info.get("json_key"),
+        "pk": info.get("pk"),
+    }
+
+
+def verify(ds, source, actor):
+    try:
+        data = ds.unsign(source.token, namespace=namespace(source, actor))
+        if data["expires"] < time.time():
+            raise BadSignature("expired")
+        return data
+    except BadSignature:
+        raise ImportProblem(
+            "Invalid or expired preview. Preview the URL again."
+        ) from None
+
+
+async def confirmed_rows(source, preview):
+    # Exit the download context before the final database write. No socket
+    # remains open while a potentially long transaction is in progress.
+    async with download(source, preview["info"], preview=False) as stream:
+        for expected in preview["sample"]:
+            row = await anext(stream, None)
+            if row is None or digest(row) != expected:
+                raise ImportProblem(
+                    "The data changed since preview. Preview the URL again."
+                )
+            yield row
+        async for row in stream:
+            yield row

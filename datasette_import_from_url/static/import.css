@@ -1,0 +1,176 @@
+dialog.import-from-url {
+  font-size: 0.9rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+dialog.import-from-url.ifu-wide {
+  width: min(960px, calc(100vw - 32px));
+}
+
+dialog.import-from-url [hidden] {
+  display: none;
+}
+
+.import-from-url p {
+  margin: 0;
+}
+
+.import-from-url fieldset,
+.import-from-url .ifu-job {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 14px;
+}
+
+.import-from-url .ifu-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.import-from-url label,
+.import-from-url summary,
+.import-from-url .ifu-summary {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.import-from-url summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+
+.import-from-url details p {
+  margin-top: 8px;
+}
+
+.import-from-url #ifu-help,
+.import-from-url #ifu-headers-help,
+.import-from-url .ifu-hint {
+  font-size: 0.83rem;
+  color: var(--muted);
+}
+
+.import-from-url #ifu-help {
+  margin-top: -8px;
+}
+
+.import-from-url :where(input:not([type="checkbox"]), select, textarea) {
+  box-sizing: border-box;
+  display: block;
+  margin-top: 5px;
+  border: 1px solid #bdcfe2;
+  border-radius: 5px;
+  padding: 8px 10px;
+  font: inherit;
+  font-weight: 400;
+  color: var(--ink);
+  background: var(--card);
+  width: 100%;
+}
+
+.import-from-url :is(input, select, textarea):focus {
+  border-color: var(--accent);
+  outline: 3px solid rgba(26, 86, 219, 0.15);
+}
+
+.import-from-url textarea {
+  font-family: ui-monospace, monospace;
+  font-size: 0.82rem;
+  resize: vertical;
+}
+
+.import-from-url .ifu-scroll {
+  max-height: min(44vh, 25rem);
+  overflow: auto;
+  border: 1px solid var(--rule);
+  border-radius: 5px;
+}
+
+.import-from-url table {
+  font-size: 0.81rem;
+  min-width: 100%;
+  width: max-content;
+  border-collapse: separate;
+}
+
+.import-from-url :is(th, td) {
+  white-space: pre-wrap;
+  max-width: 19rem;
+  padding: 6px 9px;
+  text-align: left;
+  vertical-align: top;
+  border-right: 1px solid var(--rule);
+  border-bottom: 1px solid var(--rule);
+}
+
+.import-from-url th {
+  position: sticky;
+  top: 0;
+  background: var(--paper);
+  font-weight: 600;
+  font-family: ui-monospace, monospace;
+}
+
+.import-from-url th :is(input, select) {
+  min-width: 8.5rem;
+  padding: 4px 6px;
+}
+
+.import-from-url .ifu-skip {
+  background: #f5f6f8;
+  color: var(--muted);
+}
+
+.import-from-url .ifu-skip input {
+  text-decoration: line-through;
+  background: transparent;
+}
+
+.import-from-url .ifu-null {
+  font-style: italic;
+  color: var(--muted);
+}
+
+.import-from-url .ifu-back {
+  margin-right: auto;
+}
+
+.import-from-url progress {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.import-from-url a.modal-btn {
+  text-decoration: none;
+  color: white;
+}
+
+.import-from-url .ifu-error {
+  margin-top: 12px;
+  border-radius: 4px;
+  padding: 10px 12px;
+  background: #fff1f1;
+  color: #7f1d1d;
+  border-left: 4px solid #b91c1c;
+}
+
+@media (max-width: 540px) {
+  .import-from-url .ifu-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .import-from-url :is(.modal-header, .modal-body, .modal-footer) {
+    padding-inline: 14px;
+  }
+
+  .import-from-url .modal-btn {
+    padding-inline: 10px;
+  }
+
+  .import-from-url :is(input, textarea, select) {
+    font-size: 1rem;
+  }
+}

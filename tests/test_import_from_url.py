@@ -1,11 +1,373 @@
-from datasette.app import Datasette
+import asyncio
+import json
+from contextlib import asynccontextmanager
+
 import pytest
+import pytest_asyncio
+from datasette.app import Datasette
+
+from datasette_import_from_url import BASE, source
+
+pytestmark = pytest.mark.asyncio
+ROOT = {"id": "root"}
+EDITOR = {"id": "editor"}
+REQUEST = {
+    "database": "data",
+    "url": "https://example.org/sensitive/path/cities.v1.csv?signature=abc",
+    "headers": {"Authorization": "Bearer opaque_value"},
+}
 
 
-@pytest.mark.asyncio
-async def test_plugin_is_installed():
-    datasette = Datasette(memory=True)
-    response = await datasette.client.get("/-/plugins.json")
-    assert response.status_code == 200
-    installed_plugins = {p["name"] for p in response.json()}
-    assert "datasette-import-from-url" in installed_plugins
+@pytest_asyncio.fixture
+async def ds(tmp_path):
+    path = tmp_path / "data.db"
+    path.touch()
+    ds = Datasette(
+        [str(path)],
+        internal=str(tmp_path / "internal.db"),
+        config={
+            "databases": {
+                "data": {
+                    "permissions": {
+                        "import-from-url": {"id": ["root", "editor", "fetch-only"]},
+                        "create-table": {"id": ["root", "editor", "write-only"]},
+                        "insert-row": {"id": ["root", "editor", "write-only"]},
+                    }
+                }
+            }
+        },
+    )
+    ds.root_enabled = True
+    await ds.start_background_tasks()
+    db = ds.get_database("data")
+    await db.execute_write("create table cities (id integer primary key, name text)")
+    await db.execute_write("insert into cities values (1, 'Old')")
+    await ds.refresh_schemas()
+    try:
+        yield ds
+    finally:
+        await ds.invoke_shutdown()
+
+
+@pytest.fixture
+def download(monkeypatch):
+    state = {"data": b"id,name,skip\n1,London,x\n2,Tokyo,y\n", "requests": []}
+
+    @asynccontextmanager
+    async def open_source(url, headers, *, preview, info):
+        state["requests"].append((url, headers, preview))
+
+        async def chunks():
+            if not preview and "wait" in state:
+                await state["wait"].wait()
+            data = state["data"]
+            size = state.get("size", len(data) or 1)
+            for i in range(0, len(data), size):
+                yield data[i : i + size]
+
+        yield chunks(), "text/plain"
+
+    monkeypatch.setattr(source, "open_source", open_source)
+    return state
+
+
+async def preview(ds, body=REQUEST, actor=ROOT):
+    response = await ds.client.post(BASE + "/preview", json=body, actor=actor)
+    assert response.status_code == 200, response.text
+    assert "no-store" in response.headers["cache-control"]
+    return response.json()
+
+
+def confirmation(result, body=REQUEST):
+    columns = result["target_columns"] or result["columns"]
+    return dict(
+        body,
+        token=result["token"],
+        table_name=result["table_name"],
+        columns=[
+            {"name": c["name"], "source": c["name"], "type": c["type"]} for c in columns
+        ],
+        pk=result["pk"] if body.get("table") is None else None,
+    )
+
+
+async def start(ds, data, actor=ROOT):
+    response = await ds.client.post(BASE + "/start", json=data, actor=actor)
+    assert response.status_code == 202, response.text
+    return response.json()["status_url"]
+
+
+async def finish(ds, status_url, actor=ROOT):
+    async with asyncio.timeout(5):
+        while True:
+            response = await ds.client.get(status_url, actor=actor)
+            assert response.status_code == 200, response.text
+            if response.json()["status"] in ("completed", "failed", "cancelled"):
+                return response.json()
+            await asyncio.sleep(0.01)
+
+
+async def test_plugin_is_installed(ds):
+    response = await ds.client.get("/-/plugins.json")
+    assert "datasette-import-from-url" in {p["name"] for p in response.json()}
+
+
+@pytest.mark.parametrize(
+    "actor,allowed",
+    [
+        (ROOT, True),
+        (EDITOR, True),
+        ({"id": "write-only"}, False),
+        ({"id": "fetch-only"}, False),
+        (None, False),
+    ],
+)
+async def test_action_menus_and_permissions(ds, download, actor, allowed):
+    for table in (None, "cities"):
+        page = await ds.client.get("/data" + ("/cities" if table else ""), actor=actor)
+        assert page.status_code == 200
+        assert ("data-import-from-url=" in page.text) == allowed
+        response = await ds.client.post(
+            BASE + "/preview", json=dict(REQUEST, table=table), actor=actor
+        )
+        assert response.status_code == (200 if allowed else 403)
+    assert len(download["requests"]) == (2 if allowed else 0)
+
+
+async def test_background_import_and_redaction(ds, download):
+    download["wait"] = asyncio.Event()
+    result = await preview(ds, actor=EDITOR)
+    assert result["table_name"] == "cities_1"
+    data = confirmation(result)
+    data["pk"] = "id"
+    data["columns"].pop()
+    data["columns"][1]["name"] = "city"
+    url = await start(ds, data, EDITOR)
+    assert (await ds.client.get(url, actor=ROOT)).status_code == 404
+    assert (await ds.client.get(url, actor=EDITOR)).json()["status"] in (
+        "running",
+        "pending",
+    )
+    assert not await ds.get_database("data").table_exists("cities_1")
+    download["wait"].set()
+    assert await finish(ds, url, EDITOR) == {
+        "status": "completed",
+        "row_count": 2,
+        "table_url": "/data/cities_1",
+        "error": None,
+    }
+    assert download["requests"] == [
+        (REQUEST["url"], REQUEST["headers"], p) for p in (True, False)
+    ]
+    db = ds.get_database("data")
+    assert await db.primary_keys("cities_1") == ["id"]
+    assert list((await db.execute("select * from cities_1 order by id")).dicts()) == [
+        {"id": 1, "city": "London"},
+        {"id": 2, "city": "Tokyo"},
+    ]
+    row = (
+        await ds.get_internal_database().execute(
+            "select * from import_from_url_history"
+        )
+    ).first()
+    assert row["actor_id"] == "editor" and row["operation"] == "create"
+    assert row["finished_at"] and row["source_origin"] == "https://example.org"
+    raw = (
+        json.dumps(dict(row)) + (await ds.client.get("/-/tasks.json", actor=ROOT)).text
+    )
+    for secret in ("opaque_value", "sensitive", "signature=abc"):
+        assert secret not in raw
+
+
+async def test_upsert_requires_update(ds, download):
+    body = dict(REQUEST, table="cities")
+    result = await preview(ds, body, EDITOR)
+    assert not result["can_upsert"]
+    data = confirmation(result, body)
+    response = await ds.client.post(
+        BASE + "/start", json=dict(data, upsert=True), actor=EDITOR
+    )
+    assert response.status_code == 403
+    result = await preview(ds, body)
+    assert result["can_upsert"]
+    data = confirmation(result, body)
+    failed = await finish(ds, await start(ds, data))
+    assert failed["status"] == "failed" and "duplicate" in failed["error"]
+    db = ds.get_database("data")
+    assert list((await db.execute("select * from cities")).dicts()) == [
+        {"id": 1, "name": "Old"}
+    ]
+    assert (await finish(ds, await start(ds, dict(data, upsert=True))))[
+        "status"
+    ] == "completed"
+    assert list((await db.execute("select * from cities order by id")).dicts()) == [
+        {"id": 1, "name": "London"},
+        {"id": 2, "name": "Tokyo"},
+    ]
+
+
+async def test_bound_preview_and_column_validation(ds, download):
+    data = confirmation(await preview(ds))
+    for changes in (
+        {"url": "https://example.org/other"},
+        {"headers": {}},
+        {"token": "invalid"},
+        {"pk": "missing"},
+        {"table_name": "CITIES"},
+        {"columns": [{"name": "n", "source": "id", "type": "unknown"}]},
+        {"columns": [{"name": "n", "source": "unknown", "type": "text"}]},
+    ):
+        res = await ds.client.post(
+            BASE + "/start", actor=ROOT, json=dict(data, **changes)
+        )
+        assert res.status_code == 400, res.text
+    assert (
+        await ds.client.post(BASE + "/start", actor=EDITOR, json=data)
+    ).status_code == 400
+    assert len(download["requests"]) == 1
+    download["data"] = b"id,name,skip\n1,Changed,x\n"
+    status = await finish(ds, await start(ds, data))
+    assert status["status"] == "failed" and "changed" in status["error"]
+    assert not await ds.get_database("data").table_exists("cities_1")
+
+
+@pytest.mark.parametrize(
+    "content,expected,options",
+    [
+        (b'\xef\xbb\xbf  [{"a":1.4}]', [{"a": 1.4}], {}),
+        (b"a\tb\n1\tTwo", [{"a": 1, "b": "Two"}], {}),
+        (b'{"a":1}\n{"a":2}', [{"a": 1}, {"a": 2}], {}),
+        (b'{"abc":{"v":true}}', [{"_key": "abc", "v": 1}], {}),
+        (b'{"x":[{"k":1}],"y":[{"k":2},{"k":3}]}', [{"k": 2}, {"k": 3}], {}),
+        (b'{"x":[{"k":1}],"y":[{"k":2},{"k":3}]}', [{"k": 1}], {"json_key": "x"}),
+    ],
+)
+async def test_format_round_trip(ds, download, content, expected, options):
+    download.update(data=content, size=1)
+    body = dict(REQUEST, url="https://example.org/items", **options)
+    data = confirmation(await preview(ds, body), body)
+    status = await finish(ds, await start(ds, data))
+    assert status["status"] == "completed", status
+    db = ds.get_database("data")
+    assert await db.primary_keys("items") == [data["pk"] or "id"]
+    if data["pk"] is None:
+        expected = [dict(id=i, **row) for i, row in enumerate(expected, 1)]
+    assert list((await db.execute("select * from items")).dicts()) == expected
+
+
+async def test_automatic_key_survives_vacuum(ds, download):
+    download["data"] = b"id,name\n42,A\n42,B\n42,C\n"
+    data = confirmation(await preview(ds))
+    data.pop("pk")
+    status = await finish(ds, await start(ds, data))
+    assert status["status"] == "completed", status
+    db = ds.get_database("data")
+    assert await db.primary_keys("cities_1") == ["id_"]
+    assert (await db.table_column_details("cities_1"))["id_"].type == "INTEGER"
+    await db.execute_write("delete from cities_1 where name='B'")
+    await db.execute_write("vacuum", transaction=False)
+    assert list((await db.execute("select * from cities_1 order by id_")).dicts()) == [
+        {"id_": 1, "id": 42, "name": "A"},
+        {"id_": 3, "id": 42, "name": "C"},
+    ]
+
+
+async def test_append_keeps_existing_table_without_primary_key(ds, download):
+    db = ds.get_database("data")
+    await db.execute_write("create table places (name text)")
+    body = dict(REQUEST, table="places")
+    result = await preview(ds, body)
+    assert not result["can_upsert"]
+    status = await finish(ds, await start(ds, confirmation(result, body)))
+    assert status["status"] == "completed", status
+    assert await db.primary_keys("places") == []
+    assert await db.table_columns("places") == ["name"]
+    assert (await db.execute("select count(*) from places")).single_value() == 2
+
+
+async def test_late_json_fields(ds, download):
+    download["data"] = json.dumps(
+        [{"a": i} for i in range(25)] + [{"a": 25, "ID": 42, "id_": "late"}]
+    ).encode()
+    body = dict(REQUEST, url="https://example.org/items.json")
+    result = await preview(ds, body)
+    assert result["limited"] and len(result["rows"]) == 20
+    status = await finish(ds, await start(ds, confirmation(result, body)))
+    assert status["row_count"] == 26, status
+    db = ds.get_database("data")
+    assert await db.primary_keys("items") == ["id__"]
+    assert tuple(
+        (await db.execute("select id__, ID, id_ from items where a=25")).first()
+    ) == (26, 42, "late")
+
+
+async def test_geojson_feature_collection(ds, download):
+    features = [
+        {
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [-118.24, 34.05]},
+            "properties": {"name": f"Location {i}", "films": ["A", "B"]},
+        }
+        for i in range(64)
+    ]
+    download.update(
+        data=json.dumps({"type": "FeatureCollection", "features": features}).encode(),
+        size=113,
+    )
+    body = dict(REQUEST, url="https://example.org/filming-locations.geojson")
+    result = await preview(ds, body)
+    assert result["json_key"] == "features"
+    assert result["rows"] == features[:20]
+    status = await finish(ds, await start(ds, confirmation(result, body)))
+    assert status["status"] == "completed"
+    assert status["row_count"] == len(features)
+    rows = await ds.get_database("data").execute(
+        'select * from "filming-locations" order by id'
+    )
+    assert [
+        {
+            "type": row["type"],
+            "geometry": json.loads(row["geometry"]),
+            "properties": json.loads(row["properties"]),
+        }
+        for row in rows
+    ] == features
+
+
+async def test_cancel_during_download(ds, download, monkeypatch):
+    download["wait"] = asyncio.Event()
+    registered = []
+    register = ds.add_background_task
+
+    def capture(func, name):
+        registered.append(register(func, name))
+        return registered[-1]
+
+    monkeypatch.setattr(ds, "add_background_task", capture)
+    url = await start(ds, confirmation(await preview(ds)))
+    async with asyncio.timeout(3):
+        while len(download["requests"]) < 2:
+            await asyncio.sleep(0.01)
+    registered[0].cancel()
+    assert (await finish(ds, url))["status"] == "cancelled"
+    assert not await ds.get_database("data").table_exists("cities_1")
+
+
+async def test_failed_download_does_not_publish(ds, download):
+    download["data"] = b"id,name\n" + b"1,test\n" * 25
+    result = await preview(ds)
+    download["data"] += b'2,"unfinished'
+    status = await finish(ds, await start(ds, confirmation(result)))
+    assert status["status"] == "failed"
+    assert not await ds.get_database("data").table_exists("cities_1")
+
+
+async def test_incomplete_and_wrong_method(ds, download):
+    assert (await ds.client.get(BASE + "/preview", actor=ROOT)).status_code == 405
+    assert (
+        await ds.client.post(BASE + "/start", actor=ROOT, data={"url": "x"})
+    ).status_code == 415
+    assert (
+        await ds.client.post(BASE + "/start", actor=ROOT, json=REQUEST)
+    ).status_code == 400
+    assert not download["requests"]

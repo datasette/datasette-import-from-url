@@ -11,3 +11,6 @@ venv
 dist
 build
 uv.lock
+.ruff_cache/
+*.db
+*.db-*
