@@ -7,7 +7,7 @@
   function linkOptions(query, existing) {
     const options = new URLSearchParams(query);
     const fields = existing ? ["upsert"] : ["table_name", "pk"];
-    fields.push("url", "format", "json_key", "skip");
+    fields.push("url", "format", "json_key", "skip", "unpack");
     for (const key of new Set(options.keys())) {
       if (fields.includes(key) || key.startsWith("name.") || (!existing && key.startsWith("type.")))
         continue;
@@ -97,9 +97,74 @@
     }
   }
 
+  // Keep the link identifier (parent.key) separate from the editable SQLite
+  // name. Allocate both before toggling so selection order doesn't matter.
+  function unpackGroups(data) {
+    const groups = new Map();
+    const names = new Set(data.columns.map((c) => c.name.toLowerCase()));
+    const refs = new Set(data.columns.map((c) => c.name));
+    const counts = new Map();
+    for (const fields of Object.values(data.unpack)) {
+      for (const key of Object.keys(fields)) {
+        const lower = key.trim().toLowerCase();
+        counts.set(lower, (counts.get(lower) || 0) + 1);
+      }
+    }
+    for (const { name: parent } of data.columns) {
+      if (!Object.hasOwn(data.unpack, parent)) continue;
+      const fields = [];
+      for (const [key, type] of Object.entries(data.unpack[parent])) {
+        const ref = parent + "." + key;
+        let name = ref;
+        for (let n = 2; refs.has(name); n++) name = ref + "_" + n;
+        refs.add(name);
+        let base = key.trim();
+        const lower = base.toLowerCase();
+        if (!base || counts.get(lower) > 1 || names.has(lower)) {
+          base = parent + "_" + (base || "value");
+        }
+        base = base.replace(/[\0\r\n]/g, "_").trim().slice(0, 1024);
+        let suggestedName = base;
+        for (let n = 2; names.has(suggestedName.toLowerCase()); n++) {
+          const suffix = "_" + n;
+          suggestedName = base.slice(0, 1024 - suffix.length) + suffix;
+        }
+        names.add(suggestedName.toLowerCase());
+        fields.push({ name, parent, key, suggestedName, type });
+      }
+      groups.set(parent, fields);
+    }
+    return groups;
+  }
+
+  function expandedPreview(data, groups, expanded) {
+    const columns = [];
+    for (const column of data.columns) {
+      columns.push(column);
+      if (!expanded.has(column.name) || !groups.has(column.name)) continue;
+      // Only for display. The server extracts the actual values while streaming.
+      const objects = data.rows.map((row) => {
+        const value = Object.hasOwn(row, column.name) ? row[column.name] : null;
+        return typeof value === "string" ? (value.trim() ? JSON.parse(value.trim()) : null) : value;
+      });
+      for (const field of groups.get(column.name)) {
+        const values = objects.map((obj) => obj && Object.hasOwn(obj, field.key) ? obj[field.key] : null);
+        columns.push({ ...field, values });
+      }
+    }
+    return { ...data, columns };
+  }
+
   function previewTable(table, pk, data, options, warnings) {
     const { columns, rows, target_columns: targets, pk: suggested } = data;
     const skipped = new Set(options.getAll("skip"));
+    // Derive this default without saving a skip, so collapsing the object
+    // restores the original. An explicit type, destination or key keeps it.
+    for (const source of options.getAll("unpack")) {
+      if (!Object.hasOwn(data.unpack, source)) continue;
+      if (!options.has((targets ? "name." : "type.") + source) && options.get("pk") !== source)
+        skipped.add(source);
+    }
     const sources = new Set(columns.map((c) => c.name));
     for (const [key, value] of options) {
       if (key !== "skip" && !key.startsWith("name.") && !key.startsWith("type.")) continue;
@@ -117,7 +182,7 @@
       const label = target.name + (details.length ? ` (${details.join(", ")})` : "");
       destinations.set(target.name.toLowerCase(), { ...target, option: new Option(label, target.name) });
     }
-    const controls = columns.map(({ name, type }) => {
+    const controls = columns.map(({ name, type, parent, key, suggestedName = name }) => {
       const th = document.createElement("th");
       th.scope = "col";
       head.append(th);
@@ -127,13 +192,18 @@
       if (targets) {
         th.textContent = name;
         select.setAttribute("aria-label", `Destination for ${name}`);
-        const target = skipped.has(name) ? null : mapped ?? name;
+        const target = skipped.has(name) ? null : mapped ?? suggestedName;
         destinationOptions(select, target, destinations, columns.length * targets.length > 20000);
         if (mapped !== null && target !== null && !select.value) {
           warnings.add(`No destination “${mapped}” for “${name}”.`);
         }
       } else {
-        input.value = mapped ?? name;
+        if (parent !== undefined) {
+          const label = document.createElement("small");
+          label.textContent = name;
+          th.append(label);
+        }
+        input.value = mapped ?? suggestedName;
         input.size = 10;
         input.maxLength = 1024;
         input.title = `Source column “${name}”`;
@@ -157,7 +227,7 @@
         if (skipped.has(name)) select.value = "";
       }
       th.append(select);
-      return { source: name, input, select };
+      return { source: name, parent, key, input, select };
     });
 
     // Track the key by source position so renaming a column preserves the selection.
@@ -178,17 +248,19 @@
       if (pk.selectedIndex < 0) pk.value = "";
     }
 
-    for (const row of rows) {
+    for (const [i, row] of rows.entries()) {
       const tr = body.insertRow();
-      for (const { name } of columns) {
+      for (const { name, values } of columns) {
         const cell = tr.insertCell();
-        const value = Object.hasOwn(row, name) ? row[name] : null;
+        const value = values ? values[i] : Object.hasOwn(row, name) ? row[name] : null;
         if (value == null) {
           cell.className = "ifu-null";
           cell.textContent = "NULL";
         } else {
           const text = typeof value === "object" ? JSON.stringify(value) : String(value);
-          cell.textContent = text.length > 240 ? text.slice(0, 240) + "…" : text;
+          const sample = document.createElement("span");
+          sample.textContent = text.length > 240 ? text.slice(0, 240) + "…" : text;
+          cell.append(sample);
         }
       }
     }
@@ -223,16 +295,18 @@
     return (upsert) => {
       const columns = [];
       const names = new Set();
-      for (const { source, input, select } of controls) {
+      for (const { source, parent, key, input, select } of controls) {
         if (!select.value) continue;
         const target = destinations.get(select.value.toLowerCase());
         const name = target ? target.name : input.value.trim();
         if (!name) throw new Error("Each imported column needs a name.");
         if (names.has(name.toLowerCase())) throw new Error(`More than one column maps to “${name}”.`);
         names.add(name.toLowerCase());
-        columns.push({ source, name, type: target ? target.type : select.value });
+        columns.push({ source: parent ?? source, key, name, type: target ? target.type : select.value });
       }
       if (!columns.length) throw new Error("Choose at least one column to import.");
+      if (columns.length + (!targets && !pk.value ? 1 : 0) > 2000)
+        throw new Error("Skip some columns to fit the 2,000 column limit, including the primary key.");
       const missing = targets?.filter(
         (t) => (t.required || (upsert && t.pk)) && !names.has(t.name.toLowerCase()),
       );
@@ -287,6 +361,10 @@
               <label>Primary key<select class="ifu-pk"></select></label>
             </div>
             <label hidden><input type="checkbox" class="ifu-upsert"> Update rows with matching primary keys (upsert)</label>
+            <div class="ifu-unpack" hidden>
+              <div role="group" aria-label="Unpack JSON"></div>
+              <p hidden>Unpacking skips the original column by default. Keep it to preserve keys that appear after the preview.</p>
+            </div>
             <p class="ifu-hint"></p>
             <div class="ifu-scroll" tabindex="0" role="region" aria-label="Preview rows">
               <table aria-label="Data preview"></table>
@@ -383,7 +461,7 @@
       if (table === null) {
         hint.textContent = "Rename columns, check their types or skip them.";
         if (data.format === "json" && data.limited)
-          hint.textContent += " New keys found later will add columns.";
+          hint.textContent += " New top-level keys will add columns.";
       } else {
         const updateHint = () => {
           hint.textContent = upsert.checked
@@ -397,9 +475,68 @@
         };
         updateHint();
       }
-      readColumns = previewTable(find("table"), find(".ifu-pk"), data, options, warnings);
       showPreview(true);
-      if (warnings.size) showError([...warnings].join(" ") + " Review the import settings.");
+      const groups = unpackGroups(data);
+      const expanded = new Set(options.getAll("unpack"));
+      for (const source of expanded) {
+        if (!groups.has(source)) warnings.add(`Cannot unpack “${source}” as JSON.`);
+      }
+      const section = find(".ifu-unpack");
+      const choices = section.querySelector('[role="group"]');
+      section.hidden = !groups.size;
+      const title = document.createElement("strong");
+      title.textContent = "Unpack JSON";
+      choices.replaceChildren(title);
+      for (const [source, fields] of groups) {
+        const label = document.createElement("label");
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.checked = expanded.has(source);
+        box.setAttribute("aria-label", `Unpack JSON from ${source}`);
+        const count = document.createElement("small");
+        count.textContent = `${fields.length} ${fields.length === 1 ? "key" : "keys"}`;
+        label.append(box, source, count);
+        choices.append(label);
+        box.onchange = () => {
+          if (box.checked) {
+            expanded.add(source);
+            options.append("unpack", source);
+          } else {
+            expanded.delete(source);
+            options.delete("unpack", source);
+            for (const { name } of fields) {
+              options.delete("name." + name);
+              options.delete("type." + name);
+              options.delete("skip", name);
+              if (options.get("pk") === name) options.delete("pk");
+            }
+          }
+          refresh(box.checked ? source : null);
+        };
+      }
+      function refresh(focus) {
+        const view = expandedPreview(data, groups, expanded);
+        section.querySelector("p").hidden = !expanded.size;
+        const issues = new Set(warnings);
+        const grid = find("table");
+        readColumns = previewTable(grid, find(".ifu-pk"), view, options, issues);
+        error.hidden = true;
+        if (issues.size) showError([...issues].join(" ") + " Review the import settings.");
+        const index = view.columns.findIndex((c) => c.parent === focus);
+        const scroll = find(".ifu-scroll");
+        if (index >= 0) {
+          // Show the original column's skip control alongside its first key
+          // when both fit. On narrow screens prefer the extracted fields.
+          const cells = grid.rows[0].cells;
+          const first = cells[index].getBoundingClientRect();
+          const original = cells[index - 1].getBoundingClientRect();
+          const start = first.right - original.left <= scroll.clientWidth ? original : first;
+          scroll.scrollLeft = start.left - grid.getBoundingClientRect().left;
+        } else {
+          scroll.scrollLeft = 0;
+        }
+      }
+      refresh(expanded.values().next().value ?? null);
     }
 
     async function poll(statusUrl, retries = 0) {

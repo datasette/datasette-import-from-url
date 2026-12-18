@@ -32,8 +32,20 @@ async def browser_app(tmp_path, monkeypatch):
         async def chunks():
             if url.endswith("arrays.json"):
                 yield b'{"longest":[{"n":1},{"n":2}],"places":[{"city":"Rome"}]}'
+            elif url.endswith("orders.json"):
+                yield (
+                    b'[{"id":1,"details":{"id":"A","score":3,"city":"Leeds"},'
+                    b'"other":{"city":"Oslo"},"mixed":{"a":1}},'
+                    b'{"id":2,"details":{"id":"B","score":4},'
+                    b'"other":{"city":"Bergen"},"mixed":2}]'
+                )
             elif url.endswith(".json"):
                 yield b'{"item":{"ID":42,"id_":7}}'
+            elif url.endswith("orders.csv"):
+                yield (
+                    b'payload\n"{""id"":""A"",""score"":3}"\n'
+                    b'"{""id"":""B"",""score"":4}"\n'
+                )
             elif url.startswith("https://example.org/initial.csv"):
                 yield b"id,label,unused,notes\n1,Paris,x,y\n"
             elif url.endswith("places.csv"):
@@ -218,6 +230,120 @@ async def test_link_json_and_navigation(browser_app):
     await expect(dialog).not_to_be_visible()
     await expect(page).to_have_url(base)
     assert fetches == [(url, {}, True)] * 2
+
+
+async def test_unpack_preview_and_share(browser_app):
+    page, dialog, db, fetches = browser_app
+    url = "https://example.org/orders.json"
+    await page.goto(f"{DATABASE}#import-from-url?url={url}")
+    preview = dialog.get_by_role("button", name="Preview rows")
+    await preview.click()
+    details = dialog.get_by_role("checkbox", name="Unpack JSON from details")
+    other = dialog.get_by_role("checkbox", name="Unpack JSON from other")
+    await expect(details).not_to_be_checked()
+    await expect(
+        dialog.get_by_role("checkbox", name="Unpack JSON from mixed")
+    ).to_have_count(0)
+    name = dialog.get_by_label("Name for details.id")
+    score = dialog.get_by_label("Type for details.score")
+    raw = dialog.get_by_label("Type for details", exact=True)
+    raw_other = dialog.get_by_label("Type for other", exact=True)
+    await expect(name).to_have_count(0)
+    await expect(raw).to_have_value("text")
+    await details.check()
+    await expect(raw).to_have_value("")
+    await expect(name).to_have_value("details_id")
+    await expect(score).to_have_value("integer")
+    await expect(dialog.get_by_role("cell", name="Leeds", exact=True)).to_be_visible()
+    await name.fill("code")
+    await score.select_option("float")
+    await dialog.get_by_role("combobox", name="Primary key").select_option(label="code")
+
+    # Rebuild the preview from the same sample, preserving edits and the key.
+    await other.check()
+    await expect(raw_other).to_have_value("")
+    await other.uncheck()
+    await expect(raw_other).to_have_value("text")
+    await expect(dialog.get_by_label("Name for other.city")).to_have_count(0)
+    await other.check()
+    await raw_other.select_option("text")
+    await expect(dialog.get_by_label("Name for details.city")).to_have_value(
+        "details_city"
+    )
+    await expect(dialog.get_by_label("Name for other.city")).to_have_value("other_city")
+    await expect(dialog.locator(".ifu-pk option:checked")).to_have_text("code")
+    assert fetches == [(url, {}, True)]
+    params = parse_qs(urlsplit(page.url).fragment.split("?", 1)[1])
+    assert params["unpack"] == ["details", "other"]
+    assert params["name.details.id"] == ["code"]
+    assert params["type.details.score"] == ["float"]
+    assert "skip" not in params
+    assert params["type.other"] == ["text"]
+    assert params["pk"] == ["details.id"]
+
+    await page.reload()
+    await expect(dialog).to_be_visible()
+    assert fetches == [(url, {}, True)]
+    await preview.click()
+    await expect(details).to_be_checked()
+    await expect(other).to_be_checked()
+    await expect(name).to_have_value("code")
+    await expect(score).to_have_value("float")
+    await expect(raw).to_have_value("")
+    await expect(raw_other).to_have_value("text")
+    await dialog.get_by_role("button", name="Start import").click()
+    await dialog.get_by_role("link", name="View table").wait_for()
+    assert await db.primary_keys("orders") == ["code"]
+    assert "details" not in await db.table_columns("orders")
+    result = await db.execute(
+        "select id, code, score, typeof(score), details_city, other_city, "
+        "json_extract(other, '$.city') from orders order by id"
+    )
+    assert [tuple(row) for row in result] == [
+        (1, "A", 3.0, "real", "Leeds", "Oslo", "Oslo"),
+        (2, "B", 4.0, "real", None, "Bergen", "Bergen"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "options, destination",
+    [
+        ("", ""),
+        ("&name.payload=payload", "payload"),
+        ("&name.payload=payload&skip=payload", ""),
+    ],
+)
+async def test_unpack_csv_into_existing_table(browser_app, options, destination):
+    page, dialog, db, _ = browser_app
+    await db.execute_write(
+        "create table orders (code text primary key, score integer, payload text)"
+    )
+    await db.execute_write(
+        "insert into orders values ('A', 1, json_object('id', 'original'))"
+    )
+    await page.goto(
+        DATABASE + "/orders#import-from-url?url=https://example.org/orders.csv"
+        "&unpack=payload&name.payload.id=code&upsert=1" + options
+    )
+    await dialog.get_by_role("button", name="Preview rows").click()
+    await expect(
+        dialog.get_by_label("Destination for payload", exact=True)
+    ).to_have_value(destination)
+    await expect(dialog.get_by_label("Destination for payload.id")).to_have_value(
+        "code"
+    )
+    await expect(dialog.get_by_label("Destination for payload.score")).to_have_value(
+        "score"
+    )
+    await dialog.get_by_role("button", name="Start import").click()
+    await dialog.get_by_role("link", name="View table").wait_for()
+    result = await db.execute(
+        "select code, score, json_extract(payload, '$.id') from orders order by code"
+    )
+    assert [tuple(row) for row in result] == [
+        ("A", 3, "A" if destination else "original"),
+        ("B", 4, "B" if destination else None),
+    ]
 
 
 async def test_share_column_settings_without_pasted_url(browser_app):

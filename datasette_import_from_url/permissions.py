@@ -83,11 +83,15 @@ async def make_plan(db, confirmed, preview):
     ):
         raise ImportProblem("Choose a valid table name.")
     columns = confirmed.columns
-    sources = {c.source for c in columns}
+    # A literal column named "a.b" is distinct from key "b" inside "a".
+    sources = {(c.source, c.key) for c in columns}
+    allowed = {(source, None) for source in preview["sources"]}
+    for source, keys in preview.get("unpack", {}).items():
+        allowed.update((source, key) for key in keys)
     names = {c.name for c in columns}
     if (
         len(sources) != len(columns)
-        or not sources.issubset(preview["sources"])
+        or not sources.issubset(allowed)
         or len({n.lower() for n in names}) != len(columns)
         or any(not n.strip() or "\x00" in n for n in names)
     ):

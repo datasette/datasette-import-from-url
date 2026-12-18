@@ -12,6 +12,7 @@ from datasette.utils.sqlite import check_structured_write_table
 from sqlite_utils.utils import types_for_column_types
 
 from .errors import ImportProblem
+from .source import object_cell
 
 BATCH_BYTES = 1024 * 1024
 BATCH_ROWS = 1000
@@ -25,7 +26,8 @@ def _cell(value):
 
 
 async def _stage(datasette, plan, rows, file, validators, progress):
-    sources = [c["source"] for c in plan["columns"]]
+    sources = [(c["source"], c.get("key")) for c in plan["columns"]]
+    unpack = {source for source, key in sources if key is not None}
     types = {c["name"]: c["type"] for c in plan["columns"]}
     numeric = [
         i
@@ -55,11 +57,22 @@ async def _stage(datasette, plan, rows, file, validators, progress):
                         )
                     if len(names) >= 2000:
                         raise ImportProblem("Cannot import more than 2,000 columns.")
-                    sources.append(key)
+                    sources.append((key, None))
                     names.add(key.lower())
                     extra[key] = set()
                 extra[key].add(type(value))
-        values = [_cell(row.get(key)) for key in sources]
+        # Parse each selected object just once per streamed row, after checking
+        # the original preview digests. Never materialize the whole download.
+        try:
+            objects = {source: object_cell(row.get(source)) for source in unpack}
+        except (ValueError, RecursionError):
+            raise ImportProblem(
+                f"Row {count} contains a value that cannot be unpacked as a JSON object."
+            ) from None
+        values = [
+            _cell(row.get(source) if key is None else objects[source].get(key))
+            for source, key in sources
+        ]
         for i in numeric:
             if values[i] == "":
                 values[i] = None

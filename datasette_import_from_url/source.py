@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import math
 import time
 from contextlib import aclosing, asynccontextmanager
 from typing import Literal
@@ -30,6 +31,7 @@ class Source(BaseModel):
 class Column(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     source: str
+    key: str | None = Field(default=None, max_length=1024)
     name: str = Field(min_length=1, max_length=1024)
     type: str
 
@@ -141,6 +143,65 @@ def inferred_types(rows, fmt):
     }
 
 
+def _invalid_constant(value):
+    # json.loads otherwise accepts NaN and Infinity, unlike JSON.parse.
+    raise ValueError("Invalid JSON number")
+
+
+def _finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Number out of range")
+    return number
+
+
+def object_cell(value):
+    """Accept native objects and JSON encoded in text cells. Blanks have no keys."""
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        value = value.strip()
+        if not value or value == "null":
+            return {}
+        if value.startswith("{"):
+            obj = json.loads(
+                value, parse_constant=_invalid_constant, parse_float=_finite_float
+            )
+            # Reject unpaired surrogate escapes before returning preview keys
+            # or binding child values to SQLite.
+            if "\\u" in value:
+                json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            return obj
+    raise ValueError("Expected an object")
+
+
+def unpack_candidates(rows, sources):
+    """Discover one level of keys, bounded by the maximum table width."""
+    remaining = 2000
+    candidates = {}
+    for source in sources:
+        if not remaining:
+            break
+        try:
+            objects = [object_cell(row.get(source)) for row in rows]
+        except (ValueError, RecursionError):
+            continue
+        keys = set()
+        for obj in objects:
+            if len(obj) > remaining:
+                break
+            keys.update(obj)
+            if len(keys) > remaining:
+                break
+        else:
+            if keys and all(len(key) <= 1024 for key in keys):
+                candidates[source] = inferred_types(objects, "json")
+                remaining -= len(keys)
+    return candidates
+
+
 async def sample(ds, source, actor):
     info = {}
     try:
@@ -155,12 +216,14 @@ async def sample(ds, source, actor):
         raise ImportProblem(
             "Expected 1 to 2,000 columns with names up to 1,024 characters."
         )
+    unpack = unpack_candidates(rows, types)
     content_length = info.pop("content_length", None)
     token = ds.sign(
         {
             "expires": time.time() + 1800,
             "info": info,
             "sources": list(types),
+            "unpack": {name: list(keys) for name, keys in unpack.items()},
             "sample": [digest(row) for row in rows],
         },
         namespace=namespace(source, actor),
@@ -174,6 +237,7 @@ async def sample(ds, source, actor):
         else None,
         "rows": rows,
         "columns": [{"name": name, "type": t} for name, t in types.items()],
+        "unpack": unpack,
         "limited": bool(info.get("truncated")),
         "json_key": info.get("json_key"),
         "pk": info.get("pk"),

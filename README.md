@@ -36,7 +36,9 @@ The plugin records imports in the `import_from_url_history` table in Datasette's
 - JSON arrays of objects, newline-delimited JSON and objects keyed by ID.
 - JSON objects containing arrays. Check the detected array in the preview, or set **JSON array key** to choose one.
 
-For example, try [Movie Scene Map’s filming locations](https://moviescenemap.com/data/filming-locations.geojson). The plugin detects the `features` array and imports one row per feature, with `geometry` and `properties` stored as JSON text.
+If every nonblank, non-null value in a sampled column is a JSON object, **Unpack JSON** offers to create a column for each key seen in the preview. This works with JSON inside CSV and TSV too. Unpacking skips the original column by default. To preserve keys that appear later, change **Skip column** to **text** or map the original to an existing column.
+
+Try [Movie Scene Map’s filming locations](https://moviescenemap.com/data/filming-locations.geojson). Select `properties` under **Unpack JSON** to get columns such as `name`, `latitude` and `longitude` for each feature.
 
 ## Linking to an import
 
@@ -48,6 +50,8 @@ Add `#import-from-url` to a database or table URL to open the dialog. The link c
 ```
 
 Use the original source column names for `pk`, `name.COLUMN`, `type.COLUMN` (`text`, `integer` or `float`) and `skip`. Repeat `skip` to omit several columns. On a table page, `name.COLUMN` maps to an existing column. For JSON, use `format=json&json_key=features` to select an array.
+
+Use `unpack=customer&pk=customer.id&name.customer.id=customer_id` to extract the keys of `customer` and use its `id` as the primary key named `customer_id`. Repeat `unpack` for multiple objects. To also keep the original, add `type.customer=text` for a new table or `name.customer=customer` for an existing one.
 
 Prefilled links keep the supplied download URL until you change it. The dialog keeps pasted URLs and custom headers out of the address bar. Avoid sharing signed URLs. If you generate links in code, use `URLSearchParams` to encode the values.
 

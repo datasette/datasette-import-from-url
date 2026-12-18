@@ -48,6 +48,7 @@ dialog.import-from-url [hidden] {
 
 .import-from-url #ifu-help,
 .import-from-url #ifu-headers-help,
+.import-from-url .ifu-unpack p,
 .import-from-url .ifu-hint {
   font-size: 0.83rem;
   color: var(--muted);
@@ -93,6 +94,58 @@ dialog.import-from-url [hidden] {
   resize: vertical;
 }
 
+.import-from-url .ifu-unpack [role=group] {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  max-height: 9rem;
+  overflow: auto;
+}
+
+.import-from-url .ifu-unpack label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.import-from-url .ifu-unpack label:has(:checked) {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--paper);
+}
+
+.import-from-url .ifu-unpack input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.import-from-url .ifu-unpack small,
+.import-from-url th small {
+  color: var(--muted);
+  font-size: 0.76rem;
+  font-weight: 400;
+}
+
+.import-from-url .ifu-unpack small {
+  white-space: nowrap;
+}
+
+.import-from-url .ifu-unpack p {
+  margin-top: 6px;
+}
+
+.import-from-url th small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .import-from-url .ifu-scroll {
   max-height: min(44vh, 25rem);
   overflow: auto;
@@ -120,9 +173,17 @@ dialog.import-from-url [hidden] {
 .import-from-url th {
   position: sticky;
   top: 0;
+  vertical-align: bottom;
   background: var(--paper);
   font-weight: 600;
   font-family: ui-monospace, monospace;
+}
+
+.import-from-url td span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
 }
 
 .import-from-url th :is(input, select) {

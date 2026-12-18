@@ -338,6 +338,129 @@ async def test_geojson_feature_collection(ds, download):
     ] == features
 
 
+async def test_unpack_candidates_and_types(ds, download):
+    rows = [
+        {
+            "details": {"price": 2, "active": True, "code": "004", "mixed": 3},
+            "metadata": '{"name":"A"}',
+            "mixed": {"a": 1},
+            "invalid": '{"a":1}',
+            "invalid_escape": r'{"\ud800":"a"}',
+            "not_finite": '{"a":1e9999}',
+            "not_json": '{"a":NaN}',
+            "empty": {},
+            "array": [{"a": 1}],
+        },
+        {
+            "details": {"price": 2.5, "mixed": "b", "nested": {"a": 1}, "tags": []},
+            "metadata": "  ",
+            "mixed": 3,
+            "invalid": '{"a":',
+        },
+        {"details": None, "metadata": '{"rank":1,"name":null}'},
+        {"metadata": "null"},
+    ]
+    download["data"] = json.dumps(rows).encode()
+    body = dict(REQUEST, format="json")
+    result = await preview(ds, body)
+    assert result["rows"] == rows
+    assert result["unpack"] == {
+        "details": {
+            "price": "float",
+            "active": "integer",
+            "code": "text",
+            "mixed": "text",
+            "nested": "text",
+            "tags": "text",
+        },
+        "metadata": {"name": "text", "rank": "integer"},
+    }
+
+
+async def test_unpack_selected_keys(ds, download):
+    key = 'product."code"'
+    rows = [
+        {
+            "item": {key: "001", "tags": ["a", "b"]},
+            "item.tags": "literal",
+            "store": {"tags": {"priority": 3}},
+        },
+        {"item": {key: "002"}},
+    ]
+    rows.extend({"item": {key: f"{i:03}"}} for i in range(3, 21))
+    rows.append({"item": {key: "021", "late": True}})
+    download.update(data=json.dumps(rows).encode(), size=7)
+    body = dict(REQUEST, url="https://example.org/products.json")
+    data = confirmation(await preview(ds, body), body)
+    data["pk"] = "code"
+    data["columns"] = [
+        {"source": "item", "name": "raw", "type": "text"},
+        {"source": "item", "key": key, "name": "code", "type": "text"},
+        {"source": "item", "key": "tags", "name": "labels", "type": "text"},
+        {"source": "item.tags", "name": "literal", "type": "text"},
+        {"source": "store", "key": "tags", "name": "flags", "type": "text"},
+    ]
+    status = await finish(ds, await start(ds, data))
+    assert status["status"] == "completed", status
+    db = ds.get_database("data")
+    assert await db.primary_keys("products") == ["code"]
+    assert await db.table_columns("products") == [c["name"] for c in data["columns"]]
+    products = await db.execute("select * from products order by code")
+    first, second, *_, last = products.dicts()
+    assert json.loads(first["labels"]) == ["a", "b"]
+    assert json.loads(first["flags"]) == {"priority": 3}
+    assert first["literal"] == "literal" and first["code"] == "001"
+    assert second["labels"] is None and second["flags"] is None
+    assert json.loads(last["raw"]) == rows[-1]["item"]
+
+
+@pytest.mark.parametrize("fmt,delimiter", [("csv", b","), ("tsv", b"\t")])
+async def test_unpack_delimited_upsert(ds, download, fmt, delimiter):
+    content = b'id,payload\n1,"{""city"":""London""}"\n2,"{""city"":""Tokyo""}"\n3,\n'
+    download.update(data=content.replace(b",", delimiter), size=1)
+    body = dict(REQUEST, table="cities", format=fmt)
+    result = await preview(ds, body)
+    assert result["unpack"] == {"payload": {"city": "text"}}
+    data = confirmation(result, body)
+    data["upsert"] = True
+    data["columns"][1].update(source="payload", key="city")
+    status = await finish(ds, await start(ds, data))
+    assert status["status"] == "completed", status
+    rows = await ds.get_database("data").execute("select * from cities order by id")
+    assert [tuple(row) for row in rows] == [(1, "London"), (2, "Tokyo"), (3, None)]
+
+
+async def test_unpack_requires_previewed_keys(ds, download):
+    download["data"] = b'[{"x":{"a":1},"y":{"b":2}}]'
+    body = dict(REQUEST, format="json")
+    data = confirmation(await preview(ds, body), body)
+    column = {"source": "x", "key": "a", "name": "a", "type": "integer"}
+    for columns in (
+        [dict(column, key="b")],
+        [column, dict(column, name="duplicate")],
+    ):
+        response = await ds.client.post(
+            BASE + "/start", actor=ROOT, json=dict(data, columns=columns)
+        )
+        assert response.status_code == 400
+    assert len(download["requests"]) == 1
+
+
+async def test_unpack_late_invalid_object_rolls_back(ds, download):
+    rows = [{"id": i, "payload": {"city": "Changed"}} for i in range(1, 1002)]
+    rows.append({"id": 1002, "payload": "private malformed value"})
+    download.update(data=json.dumps(rows).encode(), size=512)
+    body = dict(REQUEST, table="cities", format="json")
+    data = confirmation(await preview(ds, body), body)
+    data["upsert"] = True
+    data["columns"][1].update(source="payload", key="city")
+    status = await finish(ds, await start(ds, data))
+    assert status["status"] == "failed"
+    assert "private" not in status["error"]
+    rows = await ds.get_database("data").execute("select * from cities")
+    assert [tuple(row) for row in rows] == [(1, "Old")]
+
+
 async def test_cancel_during_download(ds, download, monkeypatch):
     download["wait"] = asyncio.Event()
     registered = []
